@@ -7,8 +7,20 @@ import type { OmpExtensionApi, SessionCore, SessionStateV1 } from "@mystravil/om
 type Handler = (event: unknown, ctx: unknown) => unknown;
 
 let current: SessionStateV1 | undefined;
+let ctx: unknown = {};
+let sessionName: string | undefined;
 const listeners = new Set<(state: SessionStateV1) => void>();
 const handlers = new Map<string, Handler[]>();
+
+/** The event context omp hands each handler; `{}` unless a test needs `ctx.ui`. */
+export function setContext(context: unknown): void {
+	ctx = context;
+}
+
+/** What `pi.getSessionName()` answers, as omp reports the session's name. */
+export function setSessionName(name: string | undefined): void {
+	sessionName = name;
+}
 
 const core: SessionCore = {
 	version: "0.0.0-fake",
@@ -28,10 +40,11 @@ function startSessionCore(_pi: OmpExtensionApi): SessionCore {
 }
 
 /** The omp extension API the hook gets: it records each handler. */
-export const pi: OmpExtensionApi = {
+export const pi: OmpExtensionApi & { getSessionName(): string | undefined } = {
 	on(event, handler) {
 		handlers.set(event, [...(handlers.get(event) ?? []), handler]);
 	},
+	getSessionName: () => sessionName,
 };
 
 /** Publishes a session state, as the core's provider does on each change. */
@@ -47,7 +60,7 @@ export function publishedEarlier(state: Omit<SessionStateV1, "v" | "at">): void 
 
 /** Runs omp's handlers for `event`. */
 export function emit(event: string, payload: unknown = {}): void {
-	for (const handler of handlers.get(event) ?? []) handler(payload, {});
+	for (const handler of handlers.get(event) ?? []) handler(payload, ctx);
 }
 
 const loader = Module as unknown as { _load(request: string, ...rest: unknown[]): unknown };

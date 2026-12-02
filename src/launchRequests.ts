@@ -312,7 +312,7 @@ export class LaunchRequestHandler implements vscode.Disposable {
 			if (mark) this.openedForRequest = true;
 			this.tracker.log.info(`Launch request ${req.id} claimed for ${req.cwd}${mark ? "; this window was opened for it" : ""}`);
 			// Focus: VS Code starts no process for an editor terminal until its tab is laid out.
-			this.tracker.launch({ cwd: req.cwd, args: req.args, env: req.env, preserveFocus: false });
+			void this.tracker.launch({ cwd: req.cwd, args: req.args, env: req.env, preserveFocus: false });
 		} catch (err) {
 			this.tracker.log.error(`Launch request ${name} failed: ${err}`);
 		}

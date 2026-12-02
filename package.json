@@ -269,6 +269,46 @@
             "default": "editor",
             "markdownDescription": "Where omp sessions open. VS Code starts an `editor` terminal only once its tab is laid out, so it can appear a moment later than a `panel` one, and restored sessions open one after another."
           },
+          "omp.terminalSessionTitle": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "Show the OMP icon and each session's title in terminal tabs. Sets `terminal.integrated.tabs.title` to `${sequence}` for the whole workspace and restores the previous value when off. The icon and the prefix-free title apply to terminals launched while enabled."
+          },
+          "omp.terminalTabDescription": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Show the working folder under terminal tab titles. Turning it off hides the subtitle for every terminal in the workspace; turning it back on restores the previous value."
+          },
+          "omp.terminalTitleCollapse": {
+            "type": "string",
+            "enum": [
+              "none",
+              "ellipsis",
+              "initials"
+            ],
+            "enumDescriptions": [
+              "Full session title in every tab.",
+              "Cut unfocused tab titles short with an ellipsis.",
+              "Abbreviate unfocused tab titles to their initials, so `Test Session` becomes `TS`."
+            ],
+            "default": "none",
+            "markdownDescription": "How an unfocused tab shortens its session title. The focused tab always shows the full title. `ellipsis` and `initials` need `omp.terminalSessionTitle`."
+          },
+          "omp.terminalTabGroup": {
+            "type": "string",
+            "enum": [
+              "new",
+              "last",
+              "none"
+            ],
+            "enumDescriptions": [
+              "Each session in its own locked editor group.",
+              "The last session's group, including one you move to another group; the first session gets a new locked group.",
+              "The active editor group, left unlocked."
+            ],
+            "default": "new",
+            "markdownDescription": "Which editor group a new session opens in."
+          },
           "omp.terminalIcon": {
             "type": "string",
             "default": "sparkle",

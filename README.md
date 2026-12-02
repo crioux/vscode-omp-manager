@@ -29,7 +29,7 @@ The extension launches every omp with `-e <extension>/out/hook/vscode-session-re
 
 To get status and restore for omp started by hand in a VS Code shell terminal, copy `out/hook/vscode-session-restore.js` from the extension's folder (`~/.vscode/extensions/mystravil.omp-manager-<version>/`) into your omp extensions directory (`~/.omp/agent/extensions/`). Copy it again after you update the extension. Loading it twice is harmless.
 
-Tab titles come from omp itself. Set `terminal.integrated.tabs.title` to include `${sequence}` to see them; the default shows only `omp`.
+OMP sets the terminal title to its session name, prefixed with `π >`. VS Code shows a terminal's title only when `terminal.integrated.tabs.title` includes `${sequence}`, so `omp.terminalSessionTitle`, off by default, writes `${sequence}` to the workspace settings and gives newly launched sessions the OMP icon. The icon replaces the prefix, so those tabs show the bare session name. `omp.terminalTabDescription` (on by default) controls the working-folder subtitle, and `omp.terminalTitleCollapse` shortens unfocused tab titles (`none`, `ellipsis`, or `initials`); `omp.terminalTabGroup` picks the editor group a session opens in. Both templates cover every terminal in the workspace. Turning a setting off restores the workspace value it replaced, and a template you set yourself is never claimed. Terminals already running keep their old title until you restart them. With the session title off, add `${sequence}` to the template yourself to see titles.
 
 The `OMP` output channel logs each launch with timings: terminal created, process started, and omp's first report. Check it when a session is slow to open.
 
@@ -151,6 +151,10 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.env` | `{}` | Extra environment variables for every omp the extension launches. |
 | `omp.newSessionCwd` | `workspaceRoot` | Where New Session starts: `workspaceRoot`, `activeFileFolder`, or `ask`. |
 | `omp.terminalLocation` | `editor` | Open sessions in the `editor` area or the `panel`. VS Code starts an editor terminal only once its tab is laid out, so it can appear a moment later than a panel one. |
+| `omp.terminalSessionTitle` | `false` | OMP icon and session title in terminal tabs, by writing `${sequence}` to the workspace's `terminal.integrated.tabs.title`. Turning it off restores the previous value. Applies to terminals launched while enabled. |
+| `omp.terminalTabDescription` | `true` | Working folder as the tab subtitle. Turning it off hides the subtitle for every terminal in the workspace; turning it back on restores the previous value. |
+| `omp.terminalTitleCollapse` | `none` | How an unfocused tab shortens its title: `none` keeps it full, `ellipsis` cuts it short, `initials` abbreviates it (`Test Session` becomes `TS`). The focused tab always shows the full title. Needs `omp.terminalSessionTitle`. |
+| `omp.terminalTabGroup` | `new` | Editor group for new sessions: `new` gives each its own locked group, `last` reuses the last session's group (following it when you move that session to another group) and starts the first session in a new locked one, `none` uses the active group unlocked. |
 | `omp.terminalIcon` | `sparkle` | Codicon id for omp terminal tabs. |
 | `omp.terminalColor` | empty | Theme color id for omp terminal tabs, for example `terminal.ansiMagenta`. |
 | `omp.restoreOnStartup` | `always` | Reopen the sessions that were open when VS Code closed: `always`, `ask`, or `never`. |

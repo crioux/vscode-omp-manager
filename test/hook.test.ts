@@ -4,8 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, beforeEach, test } from "node:test";
 import type { SessionStateV1 } from "@mystravil/omp-session-core";
-import { emit, pi, publish, publishedEarlier } from "./fake-core";
-import hook from "../hook/vscode-session-restore";
+import { emit, pi, publish, publishedEarlier, setContext, setSessionName } from "./fake-core";
+import hook, { abbreviateTitle, BARE_TITLE_ENV, ellipsisTitle, heartbeatExpired, TITLE_COLLAPSE_ENV } from "../hook/vscode-session-restore";
 
 const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-hook-"));
 const sessionFile = path.join(agentDir, "sessions", "-work-proj", "s.jsonl");
@@ -113,4 +113,148 @@ test("never throws into omp, even when the record cannot be written", () => {
 	// A directory where the map file should go makes the rename fail.
 	fs.mkdirSync(mapFile, { recursive: true });
 	assert.doesNotThrow(() => publish(session({ status: "busy", waitingOn: "ask" })));
+});
+
+/** What the hook told omp to put in the tab title. */
+const titled: string[] = [];
+const titleUi = { ui: { setTitle: (title: string) => titled.push(title) } };
+
+/** Runs `fn` with the launch's title request set, and the fake omp title state it needs. */
+function withTitleEnv<T>(env: { bare?: boolean; collapse?: "initials" | "ellipsis" }, fn: () => T): T {
+	const beforeBare = process.env[BARE_TITLE_ENV];
+	const beforeCollapse = process.env[TITLE_COLLAPSE_ENV];
+	if (env.bare) process.env[BARE_TITLE_ENV] = "1";
+	else delete process.env[BARE_TITLE_ENV];
+	if (env.collapse) process.env[TITLE_COLLAPSE_ENV] = env.collapse;
+	else delete process.env[TITLE_COLLAPSE_ENV];
+	try {
+		titled.length = 0;
+		setContext(titleUi);
+		return fn();
+	} finally {
+		emit("session_shutdown");
+		setSessionName(undefined);
+		setContext({});
+		if (beforeBare === undefined) delete process.env[BARE_TITLE_ENV];
+		else process.env[BARE_TITLE_ENV] = beforeBare;
+		if (beforeCollapse === undefined) delete process.env[TITLE_COLLAPSE_ENV];
+		else process.env[TITLE_COLLAPSE_ENV] = beforeCollapse;
+	}
+}
+
+test("a launch that asked for it shows the bare session title, without omp's brand prefix", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	withTitleEnv({ bare: true }, () => {
+		setSessionName("Test Session");
+		publish(session());
+		emit("session_start");
+		assert.equal(titled.at(-1), "Test Session");
+		const calls = titled.length;
+		// omp sets its own title again on a rename, resume, or focus swap.
+		t.mock.timers.tick(300);
+		assert.equal(titled.length, calls + 1, "re-asserts the bare title");
+		assert.equal(titled.at(-1), "Test Session");
+	});
+});
+
+test("an unnamed session is labeled with its folder", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	withTitleEnv({ bare: true }, () => {
+		publish(session({ cwd: "C:\\work\\proj" }));
+		emit("session_start");
+		assert.equal(titled.at(-1), "proj");
+	});
+});
+
+test("without the launch request the tab keeps omp's own title", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	withTitleEnv({}, () => {
+		setSessionName("Test Session");
+		publish(session());
+		emit("session_start");
+		t.mock.timers.tick(300);
+		assert.deepEqual(titled, []);
+	});
+});
+
+test("stops asserting the title once the session ends", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	withTitleEnv({ bare: true }, () => {
+		setSessionName("Test Session");
+		publish(session());
+		emit("session_start");
+		emit("session_shutdown");
+		const calls = titled.length;
+		t.mock.timers.tick(300);
+		assert.equal(titled.length, calls, "the interval is cleared with the session");
+	});
+});
+
+/** The extension's report of which omp terminal has the keyboard. */
+function focusFile(key: string | undefined): void {
+	const file = path.join(mapDir, "focused.json");
+	fs.mkdirSync(mapDir, { recursive: true });
+	if (key === undefined) fs.rmSync(file, { force: true });
+	else fs.writeFileSync(file, JSON.stringify({ key }));
+}
+
+test("abbreviates a tab that does not have the keyboard", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	withTitleEnv({ bare: true, collapse: "initials" }, () => {
+		setSessionName("Test Session");
+		publish(session());
+		focusFile("another-terminal");
+		emit("session_start");
+		assert.equal(titled.at(-1), "TS");
+		focusFile("test-terminal");
+		t.mock.timers.tick(300);
+		assert.equal(titled.at(-1), "Test Session", "the focused tab shows the full title");
+		focusFile(undefined);
+		t.mock.timers.tick(300);
+		assert.equal(titled.at(-1), "Test Session", "an unknown focus keeps it full");
+	});
+});
+
+test("cuts an unfocused tab title short for the ellipsis mode", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	withTitleEnv({ bare: true, collapse: "ellipsis" }, () => {
+		setSessionName("Fix the user-auth bug");
+		publish(session());
+		focusFile("another-terminal");
+		emit("session_start");
+		assert.equal(titled.at(-1), "Fix the user-auth…");
+		focusFile("test-terminal");
+		t.mock.timers.tick(300);
+		assert.equal(titled.at(-1), "Fix the user-auth bug");
+	});
+});
+
+test("keeps titles full without the collapse request", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	withTitleEnv({ bare: true }, () => {
+		setSessionName("Test Session");
+		publish(session());
+		focusFile("another-terminal");
+		emit("session_start");
+		t.mock.timers.tick(300);
+		assert.equal(titled.at(-1), "Test Session");
+	});
+});
+
+test("ellipsisTitle cuts only titles longer than the limit", () => {
+	assert.equal(ellipsisTitle("Fix the user-auth bug"), "Fix the user-auth…");
+	assert.equal(ellipsisTitle("Test Session"), "Test Session");
+	assert.equal(ellipsisTitle("a".repeat(30), 5), "aaaaa…");
+});
+
+test("abbreviateTitle keeps the first character of every part", () => {
+	assert.equal(abbreviateTitle("Test Session"), "TS");
+	assert.equal(abbreviateTitle("fix the user-auth bug"), "ftuab");
+	assert.equal(abbreviateTitle("ÜberStraße 2"), "Ü2");
+	assert.equal(abbreviateTitle("---"), "");
+});
+
+test("heartbeatExpired leaves room for an extension host restart", () => {
+	assert.equal(heartbeatExpired(1_000, 9_000), false, "a reload can take several seconds");
+	assert.equal(heartbeatExpired(1_000, 12_000), true, "a window that never comes back ends the session");
 });

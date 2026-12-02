@@ -24,6 +24,60 @@ import {
 
 const MAP_DIRNAME = "vscode-terminals";
 const EXIT_TAIL_BYTES = 64 * 1024;
+/**
+ * Set by the VS Code extension for a launch whose tab shows the session title. The tab
+ * carries the OMP icon, so it shows the bare title without omp's `π >` brand prefix.
+ */
+export const BARE_TITLE_ENV = "OMP_VSCODE_BARE_TITLE";
+/** Set by the VS Code extension to how an unfocused tab shortens its title: `initials` or `ellipsis`. */
+export const TITLE_COLLAPSE_ENV = "OMP_VSCODE_TITLE_COLLAPSE";
+/** How many characters an `ellipsis` title keeps. */
+const ELLIPSIS_CHARS = 18;
+/**
+ * The extension writes the key of the omp terminal that has the keyboard to this file in the
+ * map directory; omp's own focus reports never reach extension input listeners. Must match
+ * `FOCUS_FILE` in the extension.
+ */
+const FOCUS_FILENAME = "focused.json";
+/**
+ * The extension touches `<key>.alive` in the map directory every couple of seconds. A stale
+ * one means the VS Code window died with this omp still running: the pty host outlives a
+ * crashed window, and an orphan would make the next window fork the session instead of
+ * resuming it. Must match the extension's heartbeat.
+ */
+const ALIVE_SUFFIX = ".alive";
+/** Long enough for a slow window reload to re-adopt the session, short enough that a relaunch finds it gone. */
+const ALIVE_TIMEOUT_MS = 10_000;
+/** omp clears an extension-set title whenever it sets the authoritative one (rename, resume, focus swap), so re-assert at this interval. */
+const BARE_TITLE_MS = 300;
+
+/** Whether a window that last touched the heartbeat at `mtimeMs` is gone. */
+export function heartbeatExpired(mtimeMs: number, now: number): boolean {
+	return now - mtimeMs > ALIVE_TIMEOUT_MS;
+}
+
+/** `Fix the user-auth bug` -> `Fix the user-auth…`: a fixed width keeps the tab narrow. */
+export function ellipsisTitle(title: string, limit = ELLIPSIS_CHARS): string {
+	return title.length > limit ? `${title.slice(0, limit).trimEnd()}…` : title;
+}
+
+/** `Test Session` -> `TS`: the first alphanumeric character of every whitespace- or punctuation-separated part. */
+export function abbreviateTitle(title: string): string {
+	return title
+		.split(/[^\p{L}\p{N}]+/u)
+		.filter(Boolean)
+		.map((part) => part[0])
+		.join("");
+}
+
+/** The parts of omp's ctx and API the tab title uses; older omp versions lack them. */
+interface TitleUi {
+	setTitle?(title: string): void;
+}
+interface TitleContext {
+	ui?: TitleUi;
+}
+type TitleApi = OmpExtensionApi & { getSessionName?(): string | undefined };
 
 /** idle: waiting for a prompt. working: the agent loop runs. waiting: blocked on the user's answer, a tool approval or a plan review. */
 export type SessionState = "idle" | "working" | "waiting";
@@ -146,13 +200,75 @@ function safely(fn: () => void): void {
 	}
 }
 
-export default function (pi: OmpExtensionApi): void {
+export default function (pi: TitleApi): void {
 	// First, so the core's state is current inside this file's own handlers.
 	const core = startSessionCore(pi);
 	core.onState((state) => safely(() => write(state)));
+
+	// The tab title text: omp's own label without the brand prefix, which the OMP icon replaces,
+	// and abbreviated while the terminal is unfocused so more tabs fit the same row.
+	let titleContext: TitleContext | undefined;
+	let titleTimer: NodeJS.Timeout | undefined;
+	/** The omp terminal key the extension last reported as focused; absent when it cannot tell. */
+	const focusedKey = (): string | undefined => {
+		const target = targetOf(core.state());
+		if (!target) return undefined;
+		try {
+			const parsed: unknown = JSON.parse(fs.readFileSync(path.join(path.dirname(target.file), FOCUS_FILENAME), "utf8"));
+			const key = parsed && typeof parsed === "object" && "key" in parsed ? parsed.key : undefined;
+			return typeof key === "string" ? key : undefined;
+		} catch {
+			// No focus report (hand-installed hook, or the extension is not running): keep the full title.
+			return undefined;
+		}
+	};
+	const applyTitle = (): void => {
+		if (process.env[BARE_TITLE_ENV] !== "1") return;
+		const state = core.state();
+		const terminal = state?.terminal;
+		if (!state || !terminal) return;
+		const name = pi.getSessionName?.()?.trim() || state.cwd.split(/[\\/]/).filter(Boolean).pop();
+		if (!name) return;
+		let title = name;
+		const mode = process.env[TITLE_COLLAPSE_ENV];
+		if (mode === "initials" || mode === "ellipsis") {
+			const focused = focusedKey();
+			if (focused !== undefined && focused !== (terminal.vscodeTerminal || `pid-${terminal.pid}`)) {
+				title = mode === "initials" ? abbreviateTitle(name) || name : ellipsisTitle(name);
+			}
+		}
+		titleContext?.ui?.setTitle?.(title);
+	};
+	// A window that crashed takes its extension host with it but leaves the pty host running.
+	// Exiting here frees the session so the next window resumes it by id instead of forking.
+	const exitWithWindow = (): void => {
+		const target = targetOf(core.state());
+		if (!target) return;
+		const key = path.basename(target.file, ".json");
+		let mtimeMs: number;
+		try {
+			mtimeMs = fs.statSync(path.join(path.dirname(target.file), `${key}${ALIVE_SUFFIX}`)).mtimeMs;
+		} catch {
+			// No heartbeat: a hand-installed hook, or a window that shut down on purpose.
+			return;
+		}
+		if (heartbeatExpired(mtimeMs, Date.now())) process.exit(0);
+	};
 	// omp loads extensions concurrently and starts the session in those already loaded. When
 	// another extension's copy of the core publishes the first state before this file
 	// subscribes, this file's own session_start, which omp still sends it, writes that state.
-	pi.on("session_start", () => safely(() => write(core.state())));
-	pi.on("session_shutdown", () => safely(() => forget(core.state())));
+	pi.on("session_start", (_event: unknown, ctx: TitleContext) => {
+		safely(() => write(core.state()));
+		titleContext = ctx;
+		safely(applyTitle);
+		titleTimer ??= setInterval(() => {
+			safely(applyTitle);
+			safely(exitWithWindow);
+		}, BARE_TITLE_MS);
+	});
+	pi.on("session_shutdown", () => {
+		if (titleTimer) clearInterval(titleTimer);
+		titleTimer = undefined;
+		safely(() => forget(core.state()));
+	});
 }

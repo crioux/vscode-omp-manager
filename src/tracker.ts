@@ -3,14 +3,60 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
-import { normPath, ompExecutable, terminalMapDir } from "./config";
+import { agentDir, normPath, ompExecutable, terminalMapDir } from "./config";
 import { leaseHeld } from "./lease";
 import type { SessionIndex } from "./sessions";
 
 /** Env var the omp-side hook reads to tie a session to the terminal that runs it. */
 export const TERMINAL_ENV = "OMP_VSCODE_TERMINAL";
+/**
+ * Env vars the omp-side hook reads: the tab carries the OMP icon, so it shows the bare
+ * title, and abbreviates it while unfocused when asked. Must match the hook's constants.
+ */
+const BARE_TITLE_ENV = "OMP_VSCODE_BARE_TITLE";
+const TITLE_COLLAPSE_ENV = "OMP_VSCODE_TITLE_COLLAPSE";
+/** Which omp terminal has the keyboard, for collapsing the other tabs. Must match the hook. */
+const FOCUS_FILE = "focused.json";
+/**
+ * Touched beside each session record while this window is alive. The hook exits when it goes
+ * stale: a crashed window leaves its omp processes running under the pty host, and the next
+ * window would fork their sessions instead of resuming them. Must match `ALIVE_SUFFIX` there.
+ */
+const ALIVE_SUFFIX = ".alive";
+/** Well inside the hook's five-second patience, and cheap enough to run per open session. */
+const HEARTBEAT_MS = 2000;
+/** Commands that give a session its own editor group, or let the last one be shared. */
+const NEW_GROUP = "workbench.action.newGroupRight";
+const LOCK_GROUP = "workbench.action.lockEditorGroup";
+const UNLOCK_GROUP = "workbench.action.unlockEditorGroup";
 
 const STATE_KEY = "omp.openSessions";
+
+/** A `terminal.integrated` template this extension owns while a setting asks for it. */
+interface WorkspaceTemplate {
+	/** Key under `terminal.integrated`. */
+	key: string;
+	/** The value written while the extension owns it. */
+	owned: string;
+	/** Memento key holding the workspace value it replaced; absent means there was none. */
+	stateKey: string;
+}
+
+// omp sets the terminal title to `π > <session title>`; VS Code shows it only for this template.
+const TITLE_TEMPLATE: WorkspaceTemplate = {
+	key: "tabs.title",
+	owned: "${sequence}",
+	stateKey: "omp.terminalSessionTitle.previousWorkspaceTitle",
+};
+// A template that renders nothing hides the subtitle without guessing the user's own one.
+const DESCRIPTION_TEMPLATE: WorkspaceTemplate = {
+	key: "tabs.description",
+	owned: "",
+	stateKey: "omp.terminalTabDescription.previousWorkspaceDescription",
+};
+interface SavedTemplate {
+	value: string | null;
+}
 // Window close can surface as a non-shutdown exit before the extension host stops.
 // Removal waits this long so a closing window never forgets its sessions.
 const CLOSE_GRACE_MS = 1500;
@@ -129,6 +175,13 @@ export class TerminalTracker implements vscode.Disposable {
 	/** Launch timings, for diagnosing slow session starts. */
 	readonly log = vscode.window.createOutputChannel("OMP", { log: true });
 	private restoring = false;
+	/** The editor group of the last session launched or focused, for `omp.terminalTabGroup: last`. */
+	private lastGroup: vscode.ViewColumn | undefined;
+	/** Sessions opened in the editor area, whose group `last` follows when one moves. */
+	private readonly inEditor = new WeakSet<vscode.Terminal>();
+	/** Session keys whose omp processes the hook ends when this window dies. */
+	private readonly heartbeats = new Set<string>();
+	private heartTimer: NodeJS.Timeout | undefined;
 	private warnedUnreported = false;
 	/**
 	 * Saved sessions awaiting an answer to the "ask" restore prompt. save() keeps them in
@@ -158,8 +211,25 @@ export class TerminalTracker implements vscode.Disposable {
 	) {}
 
 	async start(): Promise<void> {
+		this.disposables.push(
+			vscode.workspace.onDidChangeConfiguration((e) => {
+				if (e.affectsConfiguration("omp.terminalSessionTitle") || e.affectsConfiguration("omp.terminalTabDescription")) void this.queueTemplateSync();
+			}),
+			vscode.window.onDidChangeActiveTerminal((terminal) => this.noteFocused(terminal)),
+			// A session dragged to another group leaves its old one; its new group is the active one.
+			vscode.window.tabGroups.onDidChangeTabs(() => this.noteFocusedGroup()),
+			vscode.window.tabGroups.onDidChangeTabGroups(() => this.noteFocusedGroup()),
+			// A text editor with the keyboard means no terminal has it.
+			vscode.window.onDidChangeActiveTextEditor((editor) => {
+				if (editor) this.noteFocused(undefined);
+			}),
+		);
+		this.noteFocused(vscode.window.activeTerminal);
+		await this.queueTemplateSync();
+
 		const dir = terminalMapDir();
 		fs.mkdirSync(dir, { recursive: true });
+		this.heartTimer = setInterval(() => this.beat(), HEARTBEAT_MS);
 		this.disposables.push(
 			vscode.window.onDidOpenTerminal((t) => void this.notePid(t)),
 			vscode.window.onDidCloseTerminal((t) => this.onClose(t)),
@@ -190,7 +260,109 @@ export class TerminalTracker implements vscode.Disposable {
 		if (mode === "always") await this.restore(toRestore);
 		else if (mode === "ask" && toRestore.length) this.askRestore(toRestore);
 		this.save();
+		this.beat();
 		this.changed.fire();
+	}
+
+	/** Keeps the hook's window-alive file fresh for every session this window launched. */
+	private beat(): void {
+		if (!this.heartbeats.size) return;
+		try {
+			fs.mkdirSync(terminalMapDir(), { recursive: true });
+		} catch {
+			return;
+		}
+		for (const key of this.heartbeats) {
+			try {
+				fs.writeFileSync(path.join(terminalMapDir(), `${key}${ALIVE_SUFFIX}`), "");
+			} catch {
+				// The next beat retries; a missing file keeps the session alive rather than ending it.
+			}
+		}
+	}
+
+	private templateSync: Promise<unknown> = Promise.resolve();
+
+	/** Serializes syncs, so activation and rapid setting changes cannot write out of order. */
+	private queueTemplateSync(): Promise<void> {
+		const next = this.templateSync.then(() => this.syncTemplates());
+		this.templateSync = next.catch(() => undefined);
+		return next;
+	}
+
+	/**
+	 * Owns the workspace title and description templates the settings ask for, and puts back
+	 * the values they replaced. Only workspace-level values are managed: a user or profile
+	 * default is never copied in, and a template the user set is never claimed.
+	 */
+	private async syncTemplates(): Promise<void> {
+		const cfg = vscode.workspace.getConfiguration("omp");
+		const sessionTitle = cfg.get<boolean>("terminalSessionTitle", false);
+		const tabDescription = cfg.get<boolean>("terminalTabDescription", true);
+		if (!vscode.workspace.workspaceFile && !vscode.workspace.workspaceFolders?.length) {
+			// An empty window has no workspace settings to manage; writing global ones would hit every window.
+			if (sessionTitle || !tabDescription) this.log.warn("Terminal tab settings need an open workspace; terminal.integrated.tabs was not changed.");
+			return;
+		}
+		await this.syncTemplate(TITLE_TEMPLATE, sessionTitle);
+		await this.syncTemplate(DESCRIPTION_TEMPLATE, !tabDescription);
+	}
+
+	private async syncTemplate(template: WorkspaceTemplate, own: boolean): Promise<void> {
+		const config = vscode.workspace.getConfiguration("terminal.integrated");
+		const workspaceValue = config.inspect<string>(template.key)?.workspaceValue;
+		const saved = this.ctx.workspaceState.get<SavedTemplate>(template.stateKey);
+		if (own) {
+			// Either the extension already set it or the user did; in both cases the value is right.
+			if (workspaceValue === template.owned) return;
+			const first = !saved;
+			// Capture the value before overwriting it, so turning the setting off restores exactly this.
+			if (first) await this.ctx.workspaceState.update(template.stateKey, { value: workspaceValue ?? null });
+			try {
+				await config.update(template.key, template.owned, vscode.ConfigurationTarget.Workspace);
+			} catch (err) {
+				// The write never landed: leave no ownership record for it. A prior record stays for the next sync.
+				if (first) await this.ctx.workspaceState.update(template.stateKey, undefined);
+				this.log.warn(`Could not set terminal.integrated.${template.key}: ${err instanceof Error ? err.message : String(err)}`);
+			}
+			return;
+		}
+		if (!saved) return;
+		// The user replaced the extension's template: their value stays, and ownership ends.
+		if (workspaceValue !== template.owned) {
+			await this.ctx.workspaceState.update(template.stateKey, undefined);
+			return;
+		}
+		try {
+			await config.update(template.key, saved.value ?? undefined, vscode.ConfigurationTarget.Workspace);
+			await this.ctx.workspaceState.update(template.stateKey, undefined);
+		} catch (err) {
+			// Keep the record: the next activation or setting change retries the restore.
+			this.log.warn(`Could not restore terminal.integrated.${template.key}: ${err instanceof Error ? err.message : String(err)}`);
+		}
+	}
+
+	/** Records which omp terminal has the keyboard, so the hook can abbreviate the other tabs. */
+	private noteFocused(terminal: vscode.Terminal | undefined): void {
+		const key = terminal ? envKey(terminal) : undefined;
+		if (key) this.noteFocusedGroup(terminal);
+		try {
+			const file = path.join(terminalMapDir(), FOCUS_FILE);
+			if (!key) fs.rmSync(file, { force: true });
+			else {
+				fs.mkdirSync(path.dirname(file), { recursive: true });
+				fs.writeFileSync(file, JSON.stringify({ key }));
+			}
+		} catch {
+			// The hook keeps full titles when it cannot read the file.
+		}
+	}
+
+	/** Follows the active session's editor group, so a session moved elsewhere becomes the `last` one. */
+	private noteFocusedGroup(terminal: vscode.Terminal | undefined = vscode.window.activeTerminal): void {
+		if (!terminal || !this.inEditor.has(terminal)) return;
+		const column = vscode.window.tabGroups.activeTabGroup?.viewColumn;
+		if (column !== undefined) this.lastGroup = column;
 	}
 
 	/** Session file (normalized) -> terminal and state, for every open omp terminal. */
@@ -214,7 +386,7 @@ export class TerminalTracker implements vscode.Disposable {
 	async open(opts: LaunchOptions): Promise<void> {
 		const existing = opts.sessionFile ? this.running(opts.sessionFile) : undefined;
 		if (!existing) {
-			if (!opts.sessionFile || (await this.confirmResume(opts.sessionFile))) this.launch(opts);
+			if (!opts.sessionFile || (await this.confirmResume(opts.sessionFile))) await this.launch(opts);
 			return;
 		}
 		existing.terminal.show(opts.preserveFocus);
@@ -266,12 +438,16 @@ export class TerminalTracker implements vscode.Disposable {
 	}
 
 	/** `continueTurn`: open with `--restore`, which also goes on with a turn and subagents the last omp left unfinished. */
-	launch(opts: LaunchOptions, continueTurn = false): vscode.Terminal {
+	async launch(opts: LaunchOptions, continueTurn = false): Promise<vscode.Terminal> {
 		const launchedAt = Date.now();
 		const cfg = vscode.workspace.getConfiguration("omp");
 		const key = crypto.randomUUID();
 		const location = opts.location ?? cfg.get<string>("terminalLocation");
 		const inPanel = location === "panel";
+		const sessionTitle = cfg.get<boolean>("terminalSessionTitle", false);
+		const titleCollapse = cfg.get<string>("terminalTitleCollapse", "none");
+		const groupMode = cfg.get<string>("terminalTabGroup", "new");
+		const column = inPanel ? undefined : await this.prepareGroup(groupMode);
 
 		// Apply extraArgs after the hook, before --resume or --restore. A launch request brings
 		// its own arguments instead: a --model in extraArgs would override the one it asked for.
@@ -287,10 +463,20 @@ export class TerminalTracker implements vscode.Disposable {
 		for (const [k, v] of [...Object.entries(customEnv), ...Object.entries(opts.env ?? {})]) {
 			if (typeof v === "string" && k !== TERMINAL_ENV) env[k] = v;
 		}
+		// The hook and this extension must agree on the agent directory; omp reads it from here.
+		if (cfg.get<string>("agentDir")?.trim()) env.PI_CODING_AGENT_DIR = agentDir();
+		// After the merge, so the launch's own title choice wins over a user's `omp.env` copy.
+		if (sessionTitle) env[BARE_TITLE_ENV] = "1";
+		// Shortening needs the title in the tab, which the session title setting provides.
+		if (sessionTitle && (titleCollapse === "initials" || titleCollapse === "ellipsis")) env[TITLE_COLLAPSE_ENV] = titleCollapse;
 
 		const iconId = cfg.get<string>("terminalIcon")?.trim() || "sparkle";
 		const colorId = cfg.get<string>("terminalColor")?.trim();
 		const color = colorId ? new vscode.ThemeColor(colorId) : undefined;
+		// Icons are fixed at creation: an existing terminal keeps whichever it got.
+		const iconPath = sessionTitle
+			? vscode.Uri.file(this.ctx.asAbsolutePath("media/icon.png"))
+			: new vscode.ThemeIcon(iconId, color);
 
 		const terminal = vscode.window.createTerminal({
 			// No `name`: a fixed name would pin the tab label. Without one, the tab follows
@@ -300,15 +486,19 @@ export class TerminalTracker implements vscode.Disposable {
 			shellArgs: args,
 			cwd: opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : undefined,
 			env,
-			iconPath: new vscode.ThemeIcon(iconId, color),
+			iconPath,
 			color,
 			// VS Code must not revive these itself; this tracker restores them.
 			isTransient: true,
 			location: inPanel
 				? vscode.TerminalLocation.Panel
-				: { viewColumn: vscode.ViewColumn.Active, preserveFocus: opts.preserveFocus },
+				: { viewColumn: column ?? vscode.ViewColumn.Active, preserveFocus: opts.preserveFocus },
 		});
 		if (inPanel) terminal.show(opts.preserveFocus);
+		else {
+			this.inEditor.add(terminal);
+			await this.finishGroup(groupMode, opts.preserveFocus);
+		}
 		const entry = this.track(terminal, key, opts.cwd ?? "", opts.sessionFile);
 		entry.launchedAt = launchedAt;
 		const what = opts.sessionFile ? `${reopen.slice(2)} ${opts.sessionFile}` : opts.args ? "launch request" : "new session";
@@ -318,6 +508,30 @@ export class TerminalTracker implements vscode.Disposable {
 		this.save();
 		this.changed.fire();
 		return terminal;
+	}
+
+	/** The editor group a session opens in: its own, the last session's, or the active one. */
+	private async prepareGroup(mode: string): Promise<vscode.ViewColumn | undefined> {
+		if (mode === "none") return vscode.ViewColumn.Active;
+		if (mode === "last" && this.lastGroup !== undefined && vscode.window.tabGroups.all.some((g) => g.viewColumn === this.lastGroup)) return this.lastGroup;
+		// `new`, and `last` before any session: a fresh group, never the one holding files.
+		try {
+			await vscode.commands.executeCommand(NEW_GROUP);
+		} catch (err) {
+			this.log.warn(`Could not open a new editor group: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		return vscode.ViewColumn.Active;
+	}
+
+	/** Locks the group the session landed in (or unlocks it for `none`) and remembers it for the next one. */
+	private async finishGroup(mode: string, preserveFocus: boolean | undefined): Promise<void> {
+		if (preserveFocus) return;
+		try {
+			await vscode.commands.executeCommand(mode === "none" ? UNLOCK_GROUP : LOCK_GROUP);
+		} catch (err) {
+			this.log.warn(`Could not set the editor group lock: ${err instanceof Error ? err.message : String(err)}`);
+		}
+		this.lastGroup = vscode.window.tabGroups.activeTabGroup?.viewColumn;
 	}
 
 	private since(entry: Tracked): string {
@@ -335,7 +549,7 @@ export class TerminalTracker implements vscode.Disposable {
 			for (const s of sessions) {
 				// A session may have been opened by hand while the "ask" prompt waited.
 				if (this.openSessions().has(normPath(s.sessionFile))) continue;
-				const terminal = this.launch({ cwd: s.cwd, sessionFile: s.sessionFile }, continueTurns);
+				const terminal = await this.launch({ cwd: s.cwd, sessionFile: s.sessionFile }, continueTurns);
 				const spawned = await Promise.race([terminal.processId.then(() => true), sleep(SPAWN_WAIT_MS).then(() => false)]);
 				if (!spawned) this.log.warn(`No process ${SPAWN_WAIT_MS}ms after restoring ${s.sessionFile}; restoring the next session`);
 			}
@@ -387,6 +601,8 @@ export class TerminalTracker implements vscode.Disposable {
 		if (existing) return existing;
 		const entry: Tracked = { key, terminal, cwd, sessionFile, reported: false };
 		this.tracked.push(entry);
+		// A session omp started by hand stays out of it: no window launched it to end it.
+		if (!key.startsWith(ADOPTED_PREFIX)) this.heartbeats.add(key);
 		return entry;
 	}
 
@@ -459,7 +675,9 @@ export class TerminalTracker implements vscode.Disposable {
 	private onClose(terminal: vscode.Terminal): void {
 		this.pids.delete(terminal);
 		const entry = this.tracked.find((t) => t.terminal === terminal);
-		if (!entry || terminal.exitStatus?.reason === vscode.TerminalExitReason.Shutdown) return;
+		if (!entry) return;
+		if (terminal.exitStatus?.reason === vscode.TerminalExitReason.Shutdown) return;
+		this.log.info(`[${entry.key.slice(0, 8)}] closed (${terminal.exitStatus?.reason ?? "no exit status"})`);
 		this.pendingClose.set(
 			terminal,
 			setTimeout(() => {
@@ -472,6 +690,8 @@ export class TerminalTracker implements vscode.Disposable {
 
 	private untrack(entry: Tracked): void {
 		this.tracked = this.tracked.filter((t) => t !== entry);
+		this.heartbeats.delete(entry.key);
+		fs.rmSync(path.join(terminalMapDir(), `${entry.key}${ALIVE_SUFFIX}`), { force: true });
 		fs.rmSync(path.join(terminalMapDir(), `${entry.key}.json`), { force: true });
 		this.save();
 		this.changed.fire();
@@ -489,6 +709,10 @@ export class TerminalTracker implements vscode.Disposable {
 
 	dispose(): void {
 		// Pending removals are dropped on purpose: disposal means the window is going away.
+		if (this.heartTimer) clearInterval(this.heartTimer);
+		// The heartbeat is left to go stale: a window that comes back re-adopts the terminal and
+		// resumes it, and one that does not lets the hook end the session instead of orphaning it.
+		this.heartbeats.clear();
 		for (const timer of this.pendingClose.values()) clearTimeout(timer);
 		this.pendingClose.clear();
 		for (const timer of this.reportTimers) clearTimeout(timer);
