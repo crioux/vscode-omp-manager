@@ -113,6 +113,36 @@
         "command": "omp.focusNextWaiting",
         "title": "Focus Next Session Needing Input",
         "category": "OMP"
+      },
+      {
+        "command": "omp.group.assign",
+        "title": "Move Session to Group...",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.group.removeSession",
+        "title": "Remove Session from Group",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.session.color",
+        "title": "Set Session Color...",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.group.rename",
+        "title": "Rename Group...",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.group.color",
+        "title": "Set Group Color...",
+        "category": "OMP"
+      },
+      {
+        "command": "omp.group.delete",
+        "title": "Delete Group",
+        "category": "OMP"
       }
     ],
     "keybindings": [
@@ -181,6 +211,36 @@
           "command": "omp.session.delete",
           "when": "webviewId == 'omp.main' && webviewSection == 'session' && !sessionOpen",
           "group": "4_delete@1"
+        },
+        {
+          "command": "omp.group.assign",
+          "when": "webviewId == 'omp.main' && webviewSection == 'session'",
+          "group": "5_group@1"
+        },
+        {
+          "command": "omp.group.removeSession",
+          "when": "webviewId == 'omp.main' && webviewSection == 'session' && group",
+          "group": "5_group@2"
+        },
+        {
+          "command": "omp.session.color",
+          "when": "webviewId == 'omp.main' && webviewSection == 'session'",
+          "group": "5_group@3"
+        },
+        {
+          "command": "omp.group.rename",
+          "when": "webviewId == 'omp.main' && webviewSection == 'group'",
+          "group": "1_edit@1"
+        },
+        {
+          "command": "omp.group.color",
+          "when": "webviewId == 'omp.main' && webviewSection == 'group'",
+          "group": "1_edit@2"
+        },
+        {
+          "command": "omp.group.delete",
+          "when": "webviewId == 'omp.main' && webviewSection == 'group'",
+          "group": "9_delete@1"
         }
       ],
       "commandPalette": [
@@ -210,6 +270,30 @@
         },
         {
           "command": "omp.session.delete",
+          "when": "false"
+        },
+        {
+          "command": "omp.group.assign",
+          "when": "false"
+        },
+        {
+          "command": "omp.group.removeSession",
+          "when": "false"
+        },
+        {
+          "command": "omp.session.color",
+          "when": "false"
+        },
+        {
+          "command": "omp.group.rename",
+          "when": "false"
+        },
+        {
+          "command": "omp.group.color",
+          "when": "false"
+        },
+        {
+          "command": "omp.group.delete",
           "when": "false"
         }
       ]
@@ -308,6 +392,11 @@
             ],
             "default": "new",
             "markdownDescription": "Which editor group a new session opens in."
+          },
+          "omp.terminalTabsPerGroup": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Give each session group its own locked editor group. Sessions outside a group follow `omp.terminalTabGroup`."
           },
           "omp.terminalIcon": {
             "type": "string",

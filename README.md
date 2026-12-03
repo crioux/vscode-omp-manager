@@ -6,6 +6,7 @@ A VS Code sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi) (`omp`), t
 
 - **Usage limits.** Shows the output of `omp usage` per provider, with a countdown and the local reset time. Optional status bar item and a warning when a limit gets close.
 - **Session history.** Lists your omp sessions for the current workspace, or all of them, grouped by date or folder. Groups collapse, and a folder group's `+` starts a new session there. Click a session to resume it in a terminal.
+- **Session groups.** Keep related sessions together under a name and colour: use a row's folder button, or drag it onto a group. A group's sessions open in one shared editor group and stay together in the list. Drag group headers to reorder them.
 - **Live status.** Each open session shows whether it is idle, working, or waiting on your answer. Notifies you, in VS Code or through the OS, when a background session finishes or asks a question.
 - **Restore on startup.** Reopens the omp sessions that were open when VS Code closed, in the same tab order. Can ask first.
 - **Context menu.** Open in editor or panel, copy the session id or file path, reveal the session file, delete a closed session.
@@ -32,6 +33,14 @@ To get status and restore for omp started by hand in a VS Code shell terminal, c
 OMP sets the terminal title to its session name, prefixed with `π >`. VS Code shows a terminal's title only when `terminal.integrated.tabs.title` includes `${sequence}`, so `omp.terminalSessionTitle`, off by default, writes `${sequence}` to the workspace settings and gives newly launched sessions the OMP icon. The icon replaces the prefix, so those tabs show the bare session name. `omp.terminalTabDescription` (on by default) controls the working-folder subtitle, and `omp.terminalTitleCollapse` shortens unfocused tab titles (`none`, `ellipsis`, or `initials`); `omp.terminalTabGroup` picks the editor group a session opens in. Both templates cover every terminal in the workspace. Turning a setting off restores the workspace value it replaced, and a template you set yourself is never claimed. Terminals already running keep their old title until you restart them. With the session title off, add `${sequence}` to the template yourself to see titles.
 
 The `OMP` output channel logs each launch with timings: terminal created, process started, and omp's first report. Check it when a session is slow to open.
+
+## Session groups
+
+A group keeps related sessions together, whether they are open or closed. Hover a session row and click its folder button to pick a group or create one; the same actions are on the row's context menu. Hover a group header for its actions button (rename, colour, delete). You can also drag a session row onto a group header, and drag a header onto another header to reorder the list; dropping a row below the last group takes it out of its group. A group with no sessions left disappears.
+
+Sessions in a group open in one editor group, so their terminals share a tab strip; `omp.terminalTabsPerGroup` turns that off. Drag a session within its group to reorder it, and drag group headers to reorder the groups themselves; groups are listed above Open. The group keeps its order and membership across VS Code restarts.
+
+A session's row shows the colour of its group, or its own colour from **Set Tab Color...** (the row's colour button, or the context menu). Both colour pickers start with **No colour**: it clears a group's colour, or a session's own colour, after which the group's applies again. Editor tabs ignore a terminal's colour option, so the extension colours them through VS Code's file decorations: the tab text takes the group's colour, and a session with a colour of its own shows it as a square badge after the name. The badge is an emoji square because VS Code gives a tab a single decoration colour, which would otherwise tint the text too, so a session's colour is one of the five with a square badge: red, green, yellow, blue, or purple. Group colours still use the full palette, because they tint the text. Colour markers in the sidebar are squares as well, so they do not read as the round session-state dot. Colours change on open tabs at once.
 
 ## Launch requests
 
@@ -155,6 +164,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.terminalTabDescription` | `true` | Working folder as the tab subtitle. Turning it off hides the subtitle for every terminal in the workspace; turning it back on restores the previous value. |
 | `omp.terminalTitleCollapse` | `none` | How an unfocused tab shortens its title: `none` keeps it full, `ellipsis` cuts it short, `initials` abbreviates it (`Test Session` becomes `TS`). The focused tab always shows the full title. Needs `omp.terminalSessionTitle`. |
 | `omp.terminalTabGroup` | `new` | Editor group for new sessions: `new` gives each its own locked group, `last` reuses the last session's group (following it when you move that session to another group) and starts the first session in a new locked one, `none` uses the active group unlocked. |
+| `omp.terminalTabsPerGroup` | `true` | Give each session group its own locked editor group. Sessions outside a group follow `omp.terminalTabGroup`. |
 | `omp.terminalIcon` | `sparkle` | Codicon id for omp terminal tabs. |
 | `omp.terminalColor` | empty | Theme color id for omp terminal tabs, for example `terminal.ansiMagenta`. |
 | `omp.restoreOnStartup` | `always` | Reopen the sessions that were open when VS Code closed: `always`, `ask`, or `never`. |

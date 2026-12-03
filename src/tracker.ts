@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import * as vscode from "vscode";
 import { agentDir, normPath, ompExecutable, terminalMapDir } from "./config";
+import type { SessionGroups } from "./sessionGroups";
 import { leaseHeld } from "./lease";
 import type { SessionIndex } from "./sessions";
 
@@ -169,6 +170,12 @@ export class TerminalTracker implements vscode.Disposable {
 	private tracked: Tracked[] = [];
 	private readonly pids = new Map<vscode.Terminal, number>();
 	private readonly pendingClose = new Map<vscode.Terminal, NodeJS.Timeout>();
+	/**
+	 * Terminal instance ids in creation order, which VS Code uses in an editor terminal
+	 * tab's resource URI (`vscode-terminal:/<workspace>/<id>`) and does not expose otherwise.
+	 */
+	private readonly terminalIds = new Map<vscode.Terminal, number>();
+	private nextTerminalId = 1;
 	private readonly reportTimers = new Set<NodeJS.Timeout>();
 	private readonly disposables: vscode.Disposable[] = [];
 	private watcher: fs.FSWatcher | undefined;
@@ -179,6 +186,8 @@ export class TerminalTracker implements vscode.Disposable {
 	private lastGroup: vscode.ViewColumn | undefined;
 	/** Sessions opened in the editor area, whose group `last` follows when one moves. */
 	private readonly inEditor = new WeakSet<vscode.Terminal>();
+	/** Editor group of each session group, so its sessions share a locked group. */
+	private readonly groupColumns = new Map<string, vscode.ViewColumn>();
 	/** Session keys whose omp processes the hook ends when this window dies. */
 	private readonly heartbeats = new Set<string>();
 	private heartTimer: NodeJS.Timeout | undefined;
@@ -208,6 +217,7 @@ export class TerminalTracker implements vscode.Disposable {
 		private readonly hookPath: string,
 		private readonly index: SessionIndex,
 		private readonly isLeased: (ids: readonly string[]) => Promise<boolean> = leaseHeld,
+		private readonly groups?: SessionGroups,
 	) {}
 
 	async start(): Promise<void> {
@@ -230,8 +240,13 @@ export class TerminalTracker implements vscode.Disposable {
 		const dir = terminalMapDir();
 		fs.mkdirSync(dir, { recursive: true });
 		this.heartTimer = setInterval(() => this.beat(), HEARTBEAT_MS);
+		// Ids are handed out in creation order from 1, so the terminals already open take the first ones.
+		for (const terminal of vscode.window.terminals) this.noteTerminalId(terminal);
 		this.disposables.push(
-			vscode.window.onDidOpenTerminal((t) => void this.notePid(t)),
+			vscode.window.onDidOpenTerminal((t) => {
+				this.noteTerminalId(t);
+				void this.notePid(t);
+			}),
 			vscode.window.onDidCloseTerminal((t) => this.onClose(t)),
 		);
 		try {
@@ -255,7 +270,9 @@ export class TerminalTracker implements vscode.Disposable {
 
 		const saved = this.ctx.workspaceState.get<SavedSession[]>(STATE_KEY) ?? [];
 		const open = this.openSessions();
-		const toRestore = saved.filter((s) => fileExists(s.sessionFile) && !open.has(normPath(s.sessionFile)));
+		// Grouped sessions come back in their groups' order, so the tabs land in that order.
+		const ordered = this.groups?.order(saved, (s) => this.index.find(s.sessionFile)?.id) ?? saved;
+		const toRestore = ordered.filter((s) => fileExists(s.sessionFile) && !open.has(normPath(s.sessionFile)));
 		const mode = vscode.workspace.getConfiguration("omp").get<string>("restoreOnStartup", "always");
 		if (mode === "always") await this.restore(toRestore);
 		else if (mode === "ask" && toRestore.length) this.askRestore(toRestore);
@@ -383,6 +400,19 @@ export class TerminalTracker implements vscode.Disposable {
 	 * Focuses the terminal already running `sessionFile`, or resumes it in a new one, asking
 	 * first when another omp process holds it. With `location`, an open terminal also moves there.
 	 */
+	/** The open terminal VS Code numbered `instanceId` in its editor tab resource. */
+	terminalById(instanceId: number): vscode.Terminal | undefined {
+		for (const [terminal, id] of this.terminalIds) if (id === instanceId) return terminal;
+		return undefined;
+	}
+
+	/** The session a tracked terminal runs, from the hook's report or the file it resumed. */
+	sessionIdOf(terminal: vscode.Terminal): string | undefined {
+		const entry = this.tracked.find((t) => t.terminal === terminal);
+		if (!entry) return undefined;
+		return entry.sessionId ?? (entry.sessionFile ? this.index.find(entry.sessionFile)?.id : undefined);
+	}
+
 	async open(opts: LaunchOptions): Promise<void> {
 		const existing = opts.sessionFile ? this.running(opts.sessionFile) : undefined;
 		if (!existing) {
@@ -446,8 +476,11 @@ export class TerminalTracker implements vscode.Disposable {
 		const inPanel = location === "panel";
 		const sessionTitle = cfg.get<boolean>("terminalSessionTitle", false);
 		const titleCollapse = cfg.get<string>("terminalTitleCollapse", "none");
+		const sessionId = opts.sessionFile ? this.index.find(opts.sessionFile)?.id : undefined;
+		const sessionGroup = sessionId ? this.groups?.groupOf(sessionId) : undefined;
 		const groupMode = cfg.get<string>("terminalTabGroup", "new");
-		const column = inPanel ? undefined : await this.prepareGroup(groupMode);
+		const perGroup = cfg.get<boolean>("terminalTabsPerGroup", true);
+		const column = inPanel ? undefined : await this.prepareGroup(groupMode, sessionGroup?.id, perGroup);
 
 		// Apply extraArgs after the hook, before --resume or --restore. A launch request brings
 		// its own arguments instead: a --model in extraArgs would override the one it asked for.
@@ -471,7 +504,8 @@ export class TerminalTracker implements vscode.Disposable {
 		if (sessionTitle && (titleCollapse === "initials" || titleCollapse === "ellipsis")) env[TITLE_COLLAPSE_ENV] = titleCollapse;
 
 		const iconId = cfg.get<string>("terminalIcon")?.trim() || "sparkle";
-		const colorId = cfg.get<string>("terminalColor")?.trim();
+		// The session's own or its group's colour wins over the global terminal colour.
+		const colorId = (sessionId ? this.groups?.colorOf(sessionId) : undefined) ?? cfg.get<string>("terminalColor")?.trim();
 		const color = colorId ? new vscode.ThemeColor(colorId) : undefined;
 		// Icons are fixed at creation: an existing terminal keeps whichever it got.
 		const iconPath = sessionTitle
@@ -497,7 +531,7 @@ export class TerminalTracker implements vscode.Disposable {
 		if (inPanel) terminal.show(opts.preserveFocus);
 		else {
 			this.inEditor.add(terminal);
-			await this.finishGroup(groupMode, opts.preserveFocus);
+			await this.finishGroup(groupMode, opts.preserveFocus, sessionGroup?.id, perGroup);
 		}
 		const entry = this.track(terminal, key, opts.cwd ?? "", opts.sessionFile);
 		entry.launchedAt = launchedAt;
@@ -510,8 +544,18 @@ export class TerminalTracker implements vscode.Disposable {
 		return terminal;
 	}
 
-	/** The editor group a session opens in: its own, the last session's, or the active one. */
-	private async prepareGroup(mode: string): Promise<vscode.ViewColumn | undefined> {
+	/** The editor group a session opens in: its session group's, its own, the last session's, or the active one. */
+	private async prepareGroup(mode: string, sessionGroup: string | undefined, perGroup: boolean): Promise<vscode.ViewColumn | undefined> {
+		if (perGroup && sessionGroup) {
+			const known = this.groupColumns.get(sessionGroup);
+			if (known !== undefined && vscode.window.tabGroups.all.some((g) => g.viewColumn === known)) return known;
+			try {
+				await vscode.commands.executeCommand(NEW_GROUP);
+			} catch (err) {
+				this.log.warn(`Could not open a new editor group: ${err instanceof Error ? err.message : String(err)}`);
+			}
+			return vscode.ViewColumn.Active;
+		}
 		if (mode === "none") return vscode.ViewColumn.Active;
 		if (mode === "last" && this.lastGroup !== undefined && vscode.window.tabGroups.all.some((g) => g.viewColumn === this.lastGroup)) return this.lastGroup;
 		// `new`, and `last` before any session: a fresh group, never the one holding files.
@@ -524,8 +568,14 @@ export class TerminalTracker implements vscode.Disposable {
 	}
 
 	/** Locks the group the session landed in (or unlocks it for `none`) and remembers it for the next one. */
-	private async finishGroup(mode: string, preserveFocus: boolean | undefined): Promise<void> {
+	private async finishGroup(mode: string, preserveFocus: boolean | undefined, sessionGroup?: string, perGroup?: boolean): Promise<void> {
 		if (preserveFocus) return;
+		const column = vscode.window.tabGroups.activeTabGroup?.viewColumn;
+		if (perGroup && sessionGroup && column !== undefined) {
+			// Drop mappings whose group VS Code closed in the meantime.
+			for (const [id, known] of this.groupColumns) if (!vscode.window.tabGroups.all.some((g) => g.viewColumn === known)) this.groupColumns.delete(id);
+			this.groupColumns.set(sessionGroup, column);
+		}
 		try {
 			await vscode.commands.executeCommand(mode === "none" ? UNLOCK_GROUP : LOCK_GROUP);
 		} catch (err) {
@@ -672,8 +722,13 @@ export class TerminalTracker implements vscode.Disposable {
 		}
 	}
 
+	private noteTerminalId(terminal: vscode.Terminal): void {
+		if (!this.terminalIds.has(terminal)) this.terminalIds.set(terminal, this.nextTerminalId++);
+	}
+
 	private onClose(terminal: vscode.Terminal): void {
 		this.pids.delete(terminal);
+		this.terminalIds.delete(terminal);
 		const entry = this.tracked.find((t) => t.terminal === terminal);
 		if (!entry) return;
 		if (terminal.exitStatus?.reason === vscode.TerminalExitReason.Shutdown) return;

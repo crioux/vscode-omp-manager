@@ -1,9 +1,34 @@
+# Dependencies and build output
 node_modules/
 out/
-*.vsix
 out-test/
-memory/
+*.vsix
+*.tsbuildinfo
+
+# Test and tooling side effects
+.vscode-test/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local configuration
 .env
+memory/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
 
 # Maintainer-only: tracked on the private source repo, never published here.
 /CLAUDE.md

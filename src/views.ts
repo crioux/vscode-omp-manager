@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { isWithin, normPath } from "./config";
+import type { SessionGroups } from "./sessionGroups";
 import type { SessionIndex, SessionInfo } from "./sessions";
 import type { SessionState, TerminalTracker } from "./tracker";
 import { refreshMinutes, showPace, type UsageService, visibleProviders, warnPercent } from "./usage";
@@ -101,10 +102,33 @@ html { scrollbar-color: auto; }
 .gnew { flex: none; display: flex; padding: 1px; border-radius: 3px; opacity: 0; }
 .group:hover .gnew, .gnew:focus-visible { opacity: 1; }
 .gnew:hover { background: var(--vscode-toolbar-hoverBackground); }
+/* Group actions on a named group's header; shown while the header is hovered or focused. */
+.gmenu { flex: none; display: flex; padding: 1px; border-radius: 3px; opacity: 0; }
+.group:hover .gmenu, .gmenu:focus-visible { opacity: 1; }
+.gmenu:hover { background: var(--vscode-toolbar-hoverBackground); }
+/* Move this session to a group; shown while the row is hovered or focused. */
+.gmove { flex: none; display: none; padding: 1px; border-radius: 3px; opacity: .8; }
+.item:hover .gmove, .item:hover .gcolor, .item:focus .gmove, .item:focus .gcolor { display: flex; }
+.gcolor { flex: none; display: none; padding: 1px; border-radius: 3px; opacity: .8; }
+.gcolor:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
+.gmove:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
+/* Session groups: a colour dot on the header and a chip on coloured rows; --gcolor carries the theme colour. */
+/* Colour markers are squares, so they cannot read as the round session-state dot. */
+.gdot { flex: none; width: 8px; height: 8px; border-radius: 1px; margin-right: 4px; background: var(--gcolor, var(--vscode-descriptionForeground)); }
+.cd { flex: none; width: 6px; height: 6px; border-radius: 1px; background: var(--gcolor, transparent); }
+.group.dropover, .dropend.dropover, .item.dropover { outline: 1px dashed var(--vscode-focusBorder); outline-offset: 1px; border-radius: 3px; }
+/* Reordering inside a group: a line marks where the row lands, so it does not look like a replacement. */
+.item.dropbefore { box-shadow: inset 0 2px 0 0 var(--vscode-focusBorder); }
+.item.dropafter { box-shadow: inset 0 -2px 0 0 var(--vscode-focusBorder); }
+/* Blank space below the last group: dropping a session here ungroups it. */
+.dropend { height: 16px; margin: 2px 0; }
 `;
 
 const CHEVRON_SVG = `<svg class="chev" width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M7.976 10.072l4.357-4.357.62.618L8.284 11h-.618L3 6.333l.619-.618 4.357 4.357z"/></svg>`;
 const PLUS_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M14 7v1H8v6H7V8H1V7h6V1h1v6h6z"/></svg>`;
+const MORE_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M4 8a1 1 0 1 1-2 0 1 1 0 0 1 2 0zm5 0a1 1 0 1 1-2 0 1 1 0 0 1 2 0zm5 0a1 1 0 1 1-2 0 1 1 0 0 1 2 0z"/></svg>`;
+const COLOR_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zm0 1a5 5 0 1 1 0 10A5 5 0 0 1 8 3z"/><circle cx="8" cy="8" r="2.5"/></svg>`;
+const MOVE_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path d="M6.5 2h-5L1 2.5v11l.5.5H8v-1H2V3h4.29l.85.85.36.15H14v3h1V3.5l-.5-.5H7.71l-.85-.85L6.5 2z"/><path d="M12 8v2h-2v1h2v2h1v-2h2V10h-2V8h-1z"/></svg>`;
 const SEARCH_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" class="muted"><path d="M15.25 14.19l-4.07-4.07a5.5 5.5 0 1 0-1.06 1.06l4.07 4.07 1.06-1.06zM6.5 11a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z"/></svg>`;
 
 const BODY = `
@@ -123,8 +147,10 @@ const BODY = `
 
 const SCRIPT = `
 const vscode = acquireVsCodeApi();
-const CHEVRON = ${JSON.stringify(CHEVRON_SVG)}, PLUS = ${JSON.stringify(PLUS_SVG.replace('width="16" height="16"', 'width="14" height="14"'))};
+const CHEVRON = ${JSON.stringify(CHEVRON_SVG)}, PLUS = ${JSON.stringify(PLUS_SVG.replace('width="16" height="16"', 'width="14" height="14"'))}, MOVE = ${JSON.stringify(MOVE_SVG)}, MORE = ${JSON.stringify(MORE_SVG)}, COLOR = ${JSON.stringify(COLOR_SVG)};
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+/** Theme colour id to its webview CSS variable, e.g. terminal.ansiBlue → --vscode-terminal-ansiBlue. */
+function colorVar(id) { return "--vscode-" + id.replace(/\\./g, "-"); }
 function ago(ms) {
 	const s = Math.max(0, (Date.now() - ms) / 1000);
 	if (s < 60) return "now";
@@ -213,7 +239,7 @@ usageBody.addEventListener("click", e => {
 
 const list = document.getElementById("list");
 const q = document.getElementById("q");
-let items = null, groupBy;
+let items = null, groupBy, groups = [];
 function group(ms) {
 	const now = new Date();
 	const day = 86400000, start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
@@ -241,12 +267,26 @@ function groupHtml(key, label, members, detail, cwd) {
 }
 let searching = false;
 function rowHtml(s, detail) {
-	const ctx = { webviewSection: "session", file: s.file, id: s.id, sessionOpen: !!s.state, preventDefaultContextMenuItems: true };
-	return '<button class="item" tabindex="-1" data-file="' + esc(s.file) + '" data-vscode-context="' + esc(JSON.stringify(ctx)) + '"'
+	const ctx = { webviewSection: "session", file: s.file, id: s.id, group: s.groupId || "", sessionOpen: !!s.state, preventDefaultContextMenuItems: true };
+	return '<button class="item" tabindex="-1" draggable="true" data-file="' + esc(s.file) + '" data-id="' + esc(s.id) + '" data-vscode-context="' + esc(JSON.stringify(ctx)) + '"'
 		+ ' title="' + esc(s.title) + (s.state ? " (" + STATE_LABEL[s.state] + ")" : "") + '">'
 		+ '<span class="dot' + (s.state ? " " + s.state : "") + '"></span>'
 		+ '<span class="title">' + esc(s.title) + (detail ? '<span class="detail muted">' + esc(detail) + '</span>' : "") + '</span>'
+		+ (s.color ? '<span class="cd" style="--gcolor: var(' + colorVar(s.color) + ')"></span>' : "")
+		+ '<span class="gmove" title="Move to group…" aria-label="Move to group">' + MOVE + '</span>'
+		+ '<span class="gcolor" title="Set tab color…" aria-label="Set tab color">' + COLOR + '</span>'
 		+ '<span class="time muted">' + ago(s.time) + '</span></button>';
+}
+// A named group: its own colour, a drop target for sessions, and a drag handle for reordering.
+function namedHeadHtml(g, count) {
+	const key = "sg:" + g.id;
+	const collapsed = !searching && !!state.groups[key];
+	const ctx = { webviewSection: "group", group: g.id, groupName: g.name, preventDefaultContextMenuItems: true };
+	return '<div class="group named' + (collapsed ? " collapsed" : "") + '" draggable="true" data-group-id="' + esc(g.id) + '" data-drop-group="' + esc(g.id) + '"'
+		+ ' data-vscode-context="' + esc(JSON.stringify(ctx)) + '"' + (g.color ? ' style="--gcolor: var(' + colorVar(g.color) + ')"' : "") + '>'
+		+ '<button class="gtoggle" tabindex="-1" data-group="' + esc(key) + '" aria-expanded="' + !collapsed + '" title="' + esc(g.name) + '">' + CHEVRON
+		+ (g.color ? '<span class="gdot"></span>' : '') + '<span class="label"><span>' + esc(g.name) + '</span></span><span class="count">' + count + '</span></button>'
+		+ '<span class="gmenu" title="Group actions…" aria-label="Group actions">' + MORE + '</span></div>';
 }
 function renderSessions() {
 	if (items === null) { list.innerHTML = '<div class="muted">Loading…</div>'; return; }
@@ -254,26 +294,43 @@ function renderSessions() {
 	searching = !!needle;
 	const matched = needle ? items.filter(s => (s.title + " " + s.detail).toLowerCase().includes(needle)) : items;
 	if (!matched.length) { list.innerHTML = '<div class="muted">' + (items.length ? "No matching sessions" : "No sessions yet") + '</div>'; return; }
-	// Open sessions lead; the rest keep their order inside their group. Only matched rows are
-	// grouped, so a group the search empties loses its header too.
-	const open = [], groups = new Map();
+	// Named groups hold their members whether open or closed; everything else keeps the
+	// old layout: open sessions first, then the configured date or folder grouping.
+	const open = [];
+	const named = new Map(groups.map(g => [g.id, []]));
+	const rest = new Map();
 	for (const s of matched) {
+		if (s.groupId && named.has(s.groupId)) { named.get(s.groupId).push(s); continue; }
 		if (s.state) { open.push(s); continue; }
 		const g = groupBy === "none" ? "" : groupBy === "folder" ? s.folder : group(s.time);
-		const members = groups.get(g);
+		const members = rest.get(g);
 		if (members) members.push(s);
-		else groups.set(g, [s]);
+		else rest.set(g, [s]);
 	}
 	// Live sessions re-render this list about once a second; keep keyboard focus on the same row or header.
 	const active = document.activeElement;
 	const focused = active && active.classList.contains("item") ? "f:" + active.dataset.file : active && active.classList.contains("gtoggle") ? "g:" + active.dataset.group : null;
-	let html = open.length ? groupHtml("open", "Open", open, s => s.detail) : "";
+	const openCollapsed = !searching && !!state.groups.open;
+	// Named groups come first, in their manual order; Open and the date/folder groups follow.
+	let html = "";
+	for (const g of groups) {
+		const members = named.get(g.id) || [];
+		if (!members.length) continue;
+		html += namedHeadHtml(g, members.length) + (searching || !state.groups["sg:" + g.id] ? members.map(s => rowHtml(s, s.detail)).join("") : "");
+	}
+	if (open.length || groups.length) {
+		html += '<div class="group' + (openCollapsed ? " collapsed" : "") + '" data-drop-group="open">'
+			+ '<button class="gtoggle" tabindex="-1" data-group="open" aria-expanded="' + !openCollapsed + '" title="Open">' + CHEVRON
+			+ '<span class="label"><span>Open</span></span><span class="count">' + open.length + '</span></button></div>'
+			+ (openCollapsed ? "" : open.map(s => rowHtml(s, s.detail)).join(""));
+	}
 	// A folder header already names the folder each row's detail would repeat, and can start a session there.
-	for (const [label, members] of groups) {
+	for (const [label, members] of rest) {
 		html += groupBy === "folder"
 			? groupHtml("folder:" + label, label, members, () => "", members[0].cwd)
 			: groupHtml(groupBy + ":" + label, label, members, s => s.detail);
 	}
+	html += '<div class="dropend" data-drop-group="open" title="Drop a session here to remove it from its group"></div>';
 	list.innerHTML = html;
 	const rows = navRows();
 	const again = focused === null ? undefined : rows.find(r => (r.classList.contains("item") ? "f:" + r.dataset.file : "g:" + r.dataset.group) === focused);
@@ -291,6 +348,12 @@ document.getElementById("new").addEventListener("click", () => vscode.postMessag
 list.addEventListener("click", e => {
 	const add = e.target.closest(".gnew");
 	if (add) { vscode.postMessage({ type: "new", cwd: add.dataset.cwd }); return; }
+	const menu = e.target.closest(".gmenu");
+	if (menu) {
+		const head = menu.closest("[data-group-id]");
+		if (head) vscode.postMessage({ type: "group-actions", group: head.dataset.groupId });
+		return;
+	}
 	const toggle = e.target.closest(".gtoggle");
 	if (toggle) {
 		// Collapse only applies outside a search.
@@ -300,6 +363,18 @@ list.addEventListener("click", e => {
 		else state.groups[key] = true;
 		vscode.setState(state);
 		renderSessions();
+		return;
+	}
+	const color = e.target.closest(".gcolor");
+	if (color) {
+		const item = color.closest(".item");
+		if (item) vscode.postMessage({ type: "color", id: item.dataset.id });
+		return;
+	}
+	const move = e.target.closest(".gmove");
+	if (move) {
+		const item = move.closest(".item");
+		if (item) vscode.postMessage({ type: "move", id: item.dataset.id });
 		return;
 	}
 	const el = e.target.closest(".item");
@@ -332,6 +407,75 @@ q.addEventListener("keydown", e => {
 	else if (e.key === "Enter" && list.querySelector(".item")) { e.preventDefault(); list.querySelector(".item").click(); }
 });
 q.addEventListener("input", renderSessions);
+// Drag and drop: rows move between groups (or out of them), group headers reorder.
+let dragging = null;
+function clearDrop() { for (const el of list.querySelectorAll(".dropover, .dropbefore, .dropafter")) el.classList.remove("dropover", "dropbefore", "dropafter"); }
+/** What is under the pointer: the row (reorder or assign), or the header/footer (assign, ungroup, group reorder). */
+function dropSpot(e) {
+	const row = e.target.closest(".item");
+	const target = e.target.closest("[data-drop-group], .dropend");
+	const dragged = dragging && dragging.kind === "session" && items ? items.find(s => s.id === dragging.id) : undefined;
+	const over = row && items ? items.find(s => s.id === row.dataset.id) : undefined;
+	// Same group: the row lands between rows, so the feedback is a line, not an outline.
+	const reorder = !!(dragged && over && over.id !== dragged.id && over.groupId && over.groupId === dragged.groupId);
+	const box = row ? row.getBoundingClientRect() : undefined;
+	return { row, target, reorder, after: !!box && e.clientY > box.top + box.height / 2 };
+}
+list.addEventListener("dragstart", e => {
+	// Rows sit inside their group's element, so the row wins over the enclosing header.
+	const row = e.target.closest(".item");
+	const head = row ? null : e.target.closest(".group[draggable]");
+	if (head) { dragging = { kind: "group", id: head.dataset.groupId }; }
+	else {
+		if (!row) return;
+		dragging = { kind: "session", id: row.dataset.id };
+	}
+	e.dataTransfer.effectAllowed = "move";
+	e.dataTransfer.setData("text/plain", dragging.id);
+});
+list.addEventListener("dragend", () => { dragging = null; clearDrop(); });
+list.addEventListener("dragover", e => {
+	const { row, target, reorder, after } = dropSpot(e);
+	const over = row || target;
+	if (!over || !dragging) return;
+	if (dragging.kind === "group" && (!target || target.dataset.dropGroup === "open")) return;
+	e.preventDefault();
+	e.dataTransfer.dropEffect = "move";
+	clearDrop();
+	// Hovering the row being dragged says nothing about where it would land.
+	if (dragging.kind === "session" && row && row.dataset.id === dragging.id) return;
+	if (reorder) row.classList.add(after ? "dropafter" : "dropbefore");
+	else over.classList.add("dropover");
+});
+list.addEventListener("dragleave", e => {
+	const over = e.target.closest(".item, [data-drop-group], .dropend");
+	if (over) over.classList.remove("dropover", "dropbefore", "dropafter");
+});
+list.addEventListener("drop", e => {
+	const { row, target, reorder, after } = dropSpot(e);
+	if ((!target && !row) || !dragging) return;
+	e.preventDefault();
+	clearDrop();
+	const into = target ? target.dataset.dropGroup : undefined;
+	if (dragging.kind === "session") {
+		const over = row && items ? items.find(s => s.id === row.dataset.id) : undefined;
+		if (reorder && over) {
+			const ids = items.filter(s => s.groupId === over.groupId).map(s => s.id);
+			const from = ids.indexOf(dragging.id);
+			if (from >= 0) {
+				ids.splice(from, 1);
+				ids.splice(ids.indexOf(over.id) + (after ? 1 : 0), 0, dragging.id);
+				if (ids.indexOf(dragging.id) !== from) vscode.postMessage({ type: "group-order", group: over.groupId, ids });
+			}
+		} else if (over && over.groupId) {
+			vscode.postMessage({ type: "session-group", id: dragging.id, group: over.groupId });
+		} else if (!into || into === "open") vscode.postMessage({ type: "session-ungroup", id: dragging.id });
+		else vscode.postMessage({ type: "session-group", id: dragging.id, group: into });
+	} else if (dragging.kind === "group" && target && into && into !== "open" && into !== dragging.id) {
+		vscode.postMessage({ type: "group-move", id: dragging.id, over: into, after });
+	}
+	dragging = null;
+});
 // Like native lists, the scrollbar thumb shows while the list is hovered or scrolling.
 let scrollEnd;
 list.addEventListener("scroll", () => {
@@ -342,7 +486,7 @@ list.addEventListener("scroll", () => {
 
 window.addEventListener("message", e => {
 	if (e.data.type === "usage") { ({ snapshot: usage, warnPercent, resetDisplay, showPace } = e.data); renderUsage(); }
-	else if (e.data.type === "sessions") { ({ items, groupBy } = e.data); renderSessions(); }
+	else if (e.data.type === "sessions") { ({ items, groupBy, groups } = e.data); renderSessions(); }
 });
 setInterval(() => { renderUsage(); renderSessions(); }, 60000);
 renderUsage();
@@ -363,6 +507,10 @@ interface SessionItem {
 	cwd: string;
 	/** Set only for sessions open in a terminal; "launching" until omp first reports. */
 	state?: SessionState | "launching";
+	/** The session group this session belongs to, if any. */
+	groupId?: string;
+	/** Effective tab colour: the session's own, else its group's. */
+	color?: string;
 }
 
 /** A workspace root goes by its name; anything else by the path its row shows as detail. */
@@ -399,13 +547,21 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 		private readonly index: SessionIndex,
 		private readonly tracker: TerminalTracker,
 		private readonly usage: UsageService,
+		private readonly groups: SessionGroups,
 		/** `cwd`: set when started from a folder group's header. */
 		private readonly onNew: (cwd?: string) => void,
+		/** Asks which group the session joins, from the row's move button. */
+		private readonly onMove: (id: string) => void,
+		/** Rename, colour, or delete a group, from its header's actions button. */
+		private readonly onGroupActions: (id: string) => void,
+		/** Opens the session colour picker, from the row's colour button. */
+		private readonly onColorSession: (id: string) => void,
 	) {
 		this.subs.push(
 			usage.onDidChange(() => this.postUsage()),
 			index.onDidChange(() => this.refreshSessions()),
 			tracker.onDidChange(() => this.refreshSessions()),
+			groups.onDidChange(() => this.refreshSessions()),
 			vscode.workspace.onDidChangeWorkspaceFolders(() => this.refreshSessions()),
 			vscode.workspace.onDidChangeConfiguration((e) => {
 				if (e.affectsConfiguration("omp.usage.refreshMinutes")) this.scheduleUsage();
@@ -428,6 +584,13 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 				this.refreshSessions(true);
 			} else if (m?.type === "new") this.onNew(typeof m.cwd === "string" ? m.cwd : undefined);
 			else if (m?.type === "open" && typeof m.file === "string") this.open(m.file);
+			else if (m?.type === "move" && typeof m.id === "string") this.onMove(m.id);
+			else if (m?.type === "color" && typeof m.id === "string") this.onColorSession(m.id);
+			else if (m?.type === "group-actions" && typeof m.group === "string") this.onGroupActions(m.group);
+			else if (m?.type === "group-order" && typeof m.group === "string" && Array.isArray(m.ids)) this.groups.reorderInGroup(m.group, m.ids.filter((id: unknown) => typeof id === "string"));
+			else if (m?.type === "session-group" && typeof m.id === "string" && typeof m.group === "string") this.groups.assign(m.id, m.group);
+			else if (m?.type === "session-ungroup" && typeof m.id === "string") this.groups.unassign(m.id);
+			else if (m?.type === "group-move" && typeof m.id === "string" && typeof m.over === "string" && typeof m.after === "boolean") this.moveGroup(m.id, m.over, m.after);
 		});
 		view.onDidChangeVisibility(() => {
 			this.scheduleUsage();
@@ -490,11 +653,25 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 			const folder = folders.find((f) => isWithin(s.cwd, f.uri.fsPath));
 			const rel = folder ? path.relative(folder.uri.fsPath, s.cwd) : s.cwd;
 			const state = live ? (live.launching ? "launching" : (live.state ?? "idle")) : undefined;
+			const group = this.groups.groupOf(s.id);
 			const item: SessionItem = { file: s.file, id: s.id, title: s.title, detail: rel, time: s[sortBy], cwd: s.cwd, state };
 			if (groupBy === "folder") item.folder = folderLabel(folder, rel, folders.length);
+			if (group) item.groupId = group.id;
+			const color = this.groups.colorOf(s.id);
+			if (color) item.color = color;
 			items.push(item);
 		}
-		void this.view.webview.postMessage({ type: "sessions", items, groupBy });
+		// The webview renders group members in list order, so hand it the manual order.
+		void this.view.webview.postMessage({ type: "sessions", items: this.groups.order(items, (s) => s.id), groupBy, groups: this.groups.groups() });
+	}
+
+	/** Applies a header drag: `id` lands before or after `over` in the manual order. */
+	private moveGroup(id: string, over: string, after: boolean): void {
+		const ids = this.groups.groups().map((g) => g.id).filter((g) => g !== id);
+		const at = ids.indexOf(over);
+		if (at < 0) return;
+		ids.splice(at + (after ? 1 : 0), 0, id);
+		this.groups.reorder(ids);
 	}
 
 	private open(file: string): void {

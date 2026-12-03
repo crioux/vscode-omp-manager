@@ -1,9 +1,11 @@
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { normPath } from "./config";
+import { SESSION_BADGES, SessionDecorations } from "./decorations";
 import { FocusRequestHandler } from "./focusRequests";
 import { LaunchRequestHandler } from "./launchRequests";
 import { leaseHeld } from "./lease";
+import { colorLabel, GROUP_COLORS, SESSION_COLORS, SessionGroups } from "./sessionGroups";
 import { SessionIndex, type SessionInfo } from "./sessions";
 import { systemNotify } from "./systemNotify";
 import { type StateChange, TerminalTracker } from "./tracker";
@@ -11,21 +13,46 @@ import { UsageService } from "./usage";
 import { UsageMonitor } from "./usageMonitor";
 import { OmpViewProvider, workspaceSessions } from "./views";
 
+/** Names for the five session colours, matching their square badges. */
+const SESSION_COLOR_LABEL: Record<string, string> = {
+	"terminal.ansiRed": "Red",
+	"terminal.ansiGreen": "Green",
+	"terminal.ansiYellow": "Yellow",
+	"terminal.ansiBlue": "Blue",
+	"terminal.ansiMagenta": "Purple",
+};
+
 /** What `data-vscode-context` on a session row passes to its context menu commands. */
 interface SessionContext {
 	file?: unknown;
 	id?: unknown;
+	group?: unknown;
+}
+
+/** What a group header passes to its commands. */
+interface GroupContext {
+	group?: unknown;
+	groupName?: unknown;
 }
 
 function sessionFileOf(arg: SessionContext | undefined): string | undefined {
 	return typeof arg?.file === "string" ? arg.file : undefined;
 }
 
+function sessionIdOf(arg: SessionContext | undefined): string | undefined {
+	return typeof arg?.id === "string" && arg.id ? arg.id : undefined;
+}
+
+function groupIdOf(arg: GroupContext | undefined): string | undefined {
+	return typeof arg?.group === "string" && arg.group ? arg.group : undefined;
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
 	const activatedAt = Date.now();
 	const index = new SessionIndex();
 	const usage = new UsageService();
-	const tracker = new TerminalTracker(context, context.asAbsolutePath("out/hook/vscode-session-restore.js"), index);
+	const groups = new SessionGroups(context);
+	const tracker = new TerminalTracker(context, context.asAbsolutePath("out/hook/vscode-session-restore.js"), index, leaseHeld, groups);
 
 	const newSession = async () => {
 		const config = vscode.workspace.getConfiguration("omp");
@@ -101,14 +128,106 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 		else void vscode.window.showInformationMessage("No omp session needs input.");
 	};
 
-	const view = new OmpViewProvider(index, tracker, usage, (cwd) => void (cwd ? tracker.open({ cwd }) : newSession()));
+	const view = new OmpViewProvider(index, tracker, usage, groups, (cwd) => void (cwd ? tracker.open({ cwd }) : newSession()), (id) => void assignToGroup({ id }), (id) => void groupActions(id), (id) => void chooseSessionColor(id));
+
+	/**
+	 * The palette as quick pick items, preceded by a reset entry. The picked item comes back so
+	 * the caller can tell "no colour" from a cancelled picker.
+	 */
+	const colorPick = async (
+		placeHolder: string,
+		current: string | undefined,
+		reset: string,
+		resetDescription?: string,
+		palette: readonly string[] = GROUP_COLORS,
+		label: (color: string) => string = (color) => "$(circle-filled) " + colorLabel(color),
+	) => {
+		const items: (vscode.QuickPickItem & { color?: string })[] = [{ label: reset, description: current ? resetDescription : "current" }];
+		for (const color of palette) items.push({ label: label(color), description: color === current ? "current" : undefined, color });
+		return vscode.window.showQuickPick(items, { placeHolder });
+	};
+
+	/** The session colour picker; the row's colour button and the context menu share it. */
+	const chooseSessionColor = async (id: string | undefined) => {
+		if (!id) return;
+		const group = groups.groupOf(id);
+		const picked = await colorPick(
+			"Colour for this session's tab",
+			groups.colorOf(id),
+			"No colour",
+			group ? "uses the group colour" : undefined,
+			SESSION_COLORS,
+			(color) => `${SESSION_BADGES[color]} ${SESSION_COLOR_LABEL[color] ?? colorLabel(color)}`,
+		);
+		if (picked) groups.setSessionColor(id, picked.color);
+	};
+
+	/** Rename, recolour, or delete a group; the header's actions button and the context menu share these. */
+	const renameGroup = async (id: string | undefined) => {
+		const group = id ? groups.group(id) : undefined;
+		if (!group) return;
+		const name = await vscode.window.showInputBox({ prompt: "Group name", value: group.name });
+		if (name) groups.rename(group.id, name);
+	};
+	const colorGroup = async (id: string | undefined) => {
+		const group = id ? groups.group(id) : undefined;
+		if (!group) return;
+		const picked = await colorPick(`Colour for "${group.name}"`, group.color, "No colour");
+		if (picked) groups.setGroupColor(group.id, picked.color);
+	};
+	const deleteGroup = (id: string | undefined) => {
+		// Deleting the group only ungroups its sessions; they keep their place in the tree.
+		if (id) groups.remove(id);
+	};
+	/** The header's actions picker: one list instead of three context menu entries. */
+	const groupActions = async (id: string) => {
+		const picked = await vscode.window.showQuickPick(
+			[
+				{ label: "Rename Group...", id: "rename" },
+				{ label: "Set Group Color...", id: "color" },
+				{ label: "Delete Group", id: "delete" },
+			],
+			{ placeHolder: groups.group(id)?.name ?? "Group actions" },
+		);
+		if (!picked) return;
+		if (picked.id === "rename") await renameGroup(id);
+		else if (picked.id === "color") await colorGroup(id);
+		else deleteGroup(id);
+	};
+
+	/** Asks for a session, then a group: an existing one, or a new one named now. */
+	const assignToGroup = async (arg: SessionContext | undefined) => {
+		const id = sessionIdOf(arg);
+		if (!id) return;
+		const known = groups.groups();
+		const create = "$(add) New group…";
+		const picked = await vscode.window.showQuickPick(
+			[...known.map((g) => ({ label: g.name, description: groups.groupOf(id)?.id === g.id ? "current" : undefined, id: g.id })), { label: create, id: "" }],
+			{ placeHolder: "Move this session to which group?" },
+		);
+		if (!picked) return;
+		if (picked.id) {
+			groups.assign(id, picked.id);
+			return;
+		}
+		const name = await vscode.window.showInputBox({ prompt: "New group name", placeHolder: "e.g. Frontend" });
+		const group = name ? groups.create(name) : undefined;
+		if (group) groups.assign(id, group.id);
+	};
+
+	const decorations = new SessionDecorations(tracker, groups);
 
 	context.subscriptions.push(
 		index,
 		usage,
+		groups,
 		tracker,
 		view,
 		new UsageMonitor(usage, context.globalState),
+		vscode.window.registerFileDecorationProvider(decorations),
+		decorations,
+		// A colour, group membership, or name change re-colours the open tabs at once.
+		groups.onDidChange(() => decorations.refresh()),
 		tracker.onDidChangeState(notify),
 		vscode.commands.registerCommand("omp.focusNextWaiting", focusNextWaiting),
 		vscode.window.registerWebviewViewProvider("omp.main", view),
@@ -148,6 +267,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			const file = sessionFileOf(arg);
 			if (file) return vscode.commands.executeCommand("revealFileInOS", vscode.Uri.file(file));
 		}),
+		vscode.commands.registerCommand("omp.group.assign", assignToGroup),
+		vscode.commands.registerCommand("omp.group.removeSession", (arg?: SessionContext) => {
+			const id = sessionIdOf(arg);
+			if (id) groups.unassign(id);
+		}),
+		vscode.commands.registerCommand("omp.session.color", (arg?: SessionContext) => chooseSessionColor(sessionIdOf(arg))),
+		vscode.commands.registerCommand("omp.group.rename", (arg?: GroupContext) => renameGroup(groupIdOf(arg))),
+		vscode.commands.registerCommand("omp.group.color", (arg?: GroupContext) => colorGroup(groupIdOf(arg))),
+		vscode.commands.registerCommand("omp.group.delete", (arg?: GroupContext) => deleteGroup(groupIdOf(arg))),
+		vscode.commands.registerCommand("omp.group.actions", (arg?: GroupContext) => {
+			const id = groupIdOf(arg);
+			if (id) return groupActions(id);
+		}),
 		vscode.commands.registerCommand("omp.session.delete", async (arg?: SessionContext) => {
 			const file = sessionFileOf(arg);
 			if (!file) return;
@@ -169,6 +301,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 			if (ok !== "Delete") return;
 			// Subagent transcripts live in a sibling directory named like the file without `.jsonl`.
 			const dir = file.replace(/\.jsonl$/, "");
+			if (info) groups.unassign(info.id);
 			for (const target of [file, dir]) {
 				try {
 					await vscode.workspace.fs.delete(vscode.Uri.file(target), { recursive: true, useTrash: true });

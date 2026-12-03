@@ -6,6 +6,7 @@ import { afterEach, test } from "node:test";
 import * as vscode from "vscode";
 import { anyHeld, leaseHeld } from "../src/lease";
 import type { SessionIndex, SessionInfo } from "../src/sessions";
+import { SessionGroups } from "../src/sessionGroups";
 import { type LaunchOptions, TerminalTracker } from "../src/tracker";
 
 /** State and controls the VS Code stub in `setup.ts` exposes. */
@@ -52,7 +53,7 @@ function titleTracker(opts: { workspace?: boolean } = {}) {
 	} as unknown as vscode.ExtensionContext;
 	const t = new TerminalTracker(ctx, "hook.ts", index);
 	const sync = () => (t as unknown as { syncTemplates(): Promise<void> }).syncTemplates();
-	return { t, memento, mementoUpdates, sync };
+	return { t, ctx, memento, mementoUpdates, sync };
 }
 
 const OLD = "C:\\s\\old.jsonl";
@@ -313,6 +314,9 @@ test("an enabled session title gives a new terminal the OMP image and no fixed n
 	assert.equal(options.env?.OMP_VSCODE_TITLE_COLLAPSE, "initials", "and abbreviates it while unfocused");
 });
 
+
+
+
 test("the configured codicon stays while the setting is off", async () => {
 	testing.values.set("omp.terminalIcon", "terminal");
 	const { t } = titleTracker();
@@ -480,4 +484,38 @@ test("a configured agent directory is passed to omp so the hook writes where the
 	await t.launch({});
 	const options = testing.terminals.at(-1) as { env?: Record<string, string> };
 	assert.equal(options.env?.PI_CODING_AGENT_DIR, path.join(os.tmpdir(), "omp-agent-dir"));
+});
+
+test("sessions of one group share a locked editor group, and the group colour tints their tabs", async () => {
+	const saved = new Map<string, unknown>();
+	const ctx = {
+		workspaceState: {
+			get: (key: string) => saved.get(key),
+			update: async (key: string, value: unknown) => {
+				if (value === undefined) saved.delete(key);
+				else saved.set(key, value);
+			},
+		},
+		asAbsolutePath: (p: string) => path.join("/ext", p),
+	} as unknown as vscode.ExtensionContext;
+	const groups = new SessionGroups(ctx);
+	const group = groups.create("Frontend")!;
+	groups.assign("old-id", group.id);
+	groups.assign("new-id", group.id);
+
+	testing.values.set("omp.terminalTabsPerGroup", true);
+	const t = new TerminalTracker(ctx, "hook.ts", index, async () => false, groups);
+	Object.assign(t, { watchForReport: () => {} });
+	// The first launch opens its own locked group; VS Code then reports column 1 as the active one.
+	await t.launch({ sessionFile: OLD });
+	assert.deepEqual(testing.commands, ["workbench.action.newGroupRight", "workbench.action.lockEditorGroup"]);
+	const color = (testing.terminals.at(-1) as { color?: vscode.ThemeColor }).color;
+	assert.ok(color instanceof vscode.ThemeColor);
+	assert.equal(color.id, group.color, "the tab takes the group colour");
+
+	testing.commands.length = 0;
+	testing.tabGroups.all = [{ viewColumn: 1 }];
+	await t.launch({ sessionFile: NEW });
+	assert.deepEqual(testing.commands, ["workbench.action.lockEditorGroup"], "the second session reuses the group");
+	assert.equal((testing.terminals.at(-1) as { location: { viewColumn: number } }).location.viewColumn, 1, "the column the first session landed in");
 });
