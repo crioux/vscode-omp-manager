@@ -79,8 +79,14 @@ interface TitleContext {
 }
 type TitleApi = OmpExtensionApi & { getSessionName?(): string | undefined };
 
-/** idle: waiting for a prompt. working: the agent loop runs. waiting: blocked on the user's answer, a tool approval or a plan review. */
-export type SessionState = "idle" | "working" | "waiting";
+/** idle: waiting for a prompt. working: the agent loop runs. waiting: blocked on the user's answer, a tool approval or a plan review. subagents: busy on a `task` tool, so the agent waits on subagents it spawned. */
+export type SessionState = "idle" | "working" | "waiting" | "subagents";
+
+/**
+ * Tool calls of omp's `task` tool that have not returned yet. The core reports the session
+ * as busy for the whole tool run, so only this set tells a subagent wait from another tool.
+ */
+const subagentTasks = new Set<string>();
 
 /** Where a session's record goes, and what it records about the terminal. */
 interface Target {
@@ -106,7 +112,8 @@ function targetOf(state: SessionStateV1 | undefined): Target | null {
 
 function stateOf(state: SessionStateV1): SessionState {
 	if (state.waitingOn) return "waiting";
-	return state.status === "busy" ? "working" : "idle";
+	if (state.status !== "busy") return "idle";
+	return subagentTasks.size ? "subagents" : "working";
 }
 
 function write(state: SessionStateV1 | undefined): void {
@@ -258,6 +265,7 @@ export default function (pi: TitleApi): void {
 	// another extension's copy of the core publishes the first state before this file
 	// subscribes, this file's own session_start, which omp still sends it, writes that state.
 	pi.on("session_start", (_event: unknown, ctx: TitleContext) => {
+		subagentTasks.clear();
 		safely(() => write(core.state()));
 		titleContext = ctx;
 		safely(applyTitle);
@@ -266,6 +274,26 @@ export default function (pi: TitleApi): void {
 			safely(exitWithWindow);
 		}, BARE_TITLE_MS);
 	});
+	// A `task` tool call runs a subagent; the main session is busy until its result arrives.
+	const taskStarted = (event: unknown): void => {
+		const call = event as { toolName?: unknown; toolCallId?: unknown };
+		if (call?.toolName !== "task" || call.toolCallId === undefined) return;
+		subagentTasks.add(String(call.toolCallId));
+		safely(() => write(core.state()));
+	};
+	pi.on("tool_call", taskStarted);
+	pi.on("tool_result", (event: unknown) => {
+		const call = event as { toolCallId?: unknown };
+		if (call?.toolCallId === undefined || !subagentTasks.delete(String(call.toolCallId))) return;
+		safely(() => write(core.state()));
+	});
+	// A new agent run or session starts without the old tasks, whatever their results did.
+	const dropTasks = (): void => void subagentTasks.clear();
+	pi.on("agent_end", dropTasks);
+	pi.on("session_switch", dropTasks);
+	pi.on("session_clear", dropTasks);
+	pi.on("session_branch", dropTasks);
+
 	pi.on("session_shutdown", () => {
 		if (titleTimer) clearInterval(titleTimer);
 		titleTimer = undefined;

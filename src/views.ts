@@ -82,12 +82,14 @@ html { scrollbar-color: auto; }
 .time { flex: none; font-size: 11px; }
 .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: transparent; }
 .dot.idle { background: var(--vscode-testing-iconPassed, #3fb950); }
-.dot.working { background: var(--vscode-progressBar-background, #0078d4); animation: pulse 1.2s ease-in-out infinite; }
-.dot.waiting { background: var(--vscode-editorWarning-foreground, #cca700); }
+/* Processing fades green, a question to the operator blue, a wait on subagents orange. */
+.dot.working { background: var(--vscode-testing-iconPassed, #3fb950); animation: pulse 1.2s ease-in-out infinite; }
+.dot.waiting { background: var(--vscode-terminal-ansiBlue, #2472c8); animation: pulse 1.2s ease-in-out infinite; }
+.dot.subagents { background: var(--vscode-charts-orange, #d18616); animation: pulse 1.2s ease-in-out infinite; }
 /* Resumed, and omp has not reported yet: it can take several seconds to boot and paint. */
 .dot.launching { box-shadow: inset 0 0 0 1px var(--vscode-descriptionForeground); animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .3; } }
-@media (prefers-reduced-motion: reduce) { .dot.working, .dot.launching { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .dot.working, .dot.waiting, .dot.subagents, .dot.launching { animation: none; } }
 .group { display: flex; align-items: center; margin: 10px 0 4px; }
 .group:first-child { margin-top: 0; }
 .gtoggle { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; padding: 1px 4px 1px 0; border-radius: 3px; text-align: left; white-space: nowrap; }
@@ -248,7 +250,7 @@ function group(ms) {
 	if (ms >= start - 6 * day) return "This week";
 	return "Older";
 }
-const STATE_LABEL = { launching: "open, starting", idle: "open, idle", working: "open, working", waiting: "open, needs input" };
+const STATE_LABEL = { launching: "open, starting", idle: "open, idle", working: "open, working", subagents: "open, on subagents", waiting: "open, needs input" };
 // Collapsed groups by key; ignored while searching so every match shows.
 state.groups = state.groups || {};
 function headHtml(key, label, count, collapsed, cwd) {

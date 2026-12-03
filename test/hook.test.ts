@@ -62,6 +62,28 @@ test("reports busy as working, and any wait on the user as waiting", () => {
 	assert.equal(record()?.state, "idle");
 });
 
+test("reports a running task tool as waiting on subagents", () => {
+	publish(session({ status: "busy" }));
+	assert.equal(record()?.state, "working");
+	emit("tool_call", { toolName: "task", toolCallId: "t1" });
+	assert.equal(record()?.state, "subagents");
+	emit("tool_call", { toolName: "bash", toolCallId: "t2" });
+	assert.equal(record()?.state, "subagents", "another tool does not clear it");
+	emit("tool_result", { toolCallId: "t1" });
+	assert.equal(record()?.state, "working");
+	// A wait on the operator outranks the subagent wait.
+	emit("tool_call", { toolName: "task", toolCallId: "t3" });
+	publish(session({ status: "busy", waitingOn: "ask" }));
+	assert.equal(record()?.state, "waiting");
+	emit("tool_result", { toolCallId: "t3" });
+	assert.equal(record()?.state, "waiting");
+	// The end of the run drops whatever the tool results did not.
+	emit("tool_call", { toolName: "task", toolCallId: "t4" });
+	emit("agent_end");
+	publish(session({ status: "busy" }));
+	assert.equal(record()?.state, "working", "the next turn starts clean");
+});
+
 test("writes the first state at session start when another copy of the core published it before the hook subscribed", () => {
 	publishedEarlier(session());
 	assert.equal(record(), undefined);

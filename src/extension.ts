@@ -91,7 +91,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 	// A panel terminal has no tab and counts as not looked at. A question also notifies from
 	// idle: omp ends the turn before it opens a plan review.
 	const notify = ({ sessionFile, terminal, previous, state, workedMs }: StateChange) => {
-		if (previous === undefined || state === "working" || (state === "idle" && previous !== "working")) return;
+		if (previous === undefined || state === "working" || state === "subagents" || (state === "idle" && previous !== "working" && previous !== "subagents")) return;
 		const config = vscode.workspace.getConfiguration("omp");
 		if (state === "waiting" ? !config.get<boolean>("notify.onInput", true) : !config.get<boolean>("notify.onFinish", true)) return;
 		// Questions always notify; a quick reply finishing does not.

@@ -71,8 +71,10 @@ const REPORT_TIMEOUT_MS = 10_000;
 const ADOPTED_PREFIX = "pid-";
 
 /** What the omp in a terminal is doing, as reported by the hook. */
-export type SessionState = "idle" | "working" | "waiting";
-const STATES: readonly string[] = ["idle", "working", "waiting"] satisfies SessionState[];
+export type SessionState = "idle" | "working" | "subagents" | "waiting";
+/** Both kinds of a running turn, for timings and notifications. */
+const busy = (state: SessionState | undefined): boolean => state === "working" || state === "subagents";
+const STATES: readonly string[] = ["idle", "working", "subagents", "waiting"] satisfies SessionState[];
 
 /** Written by the omp hook to `<agentDir>/vscode-terminals/<key>.json`. */
 interface MapRecord {
@@ -703,11 +705,11 @@ export class TerminalTracker implements vscode.Disposable {
 		entry.sessionFile = rec.sessionFile;
 		entry.cwd = cwd;
 
-		// Track working time
+		// Working time spans both busy states: processing, and waiting on subagents.
 		let workedMs: number | undefined;
-		if (state === "working" && previous !== "working") {
+		if (busy(state) && !busy(previous)) {
 			entry.workingSince = Date.now();
-		} else if (state !== "working" && previous === "working" && entry.workingSince) {
+		} else if (!busy(state) && busy(previous) && entry.workingSince) {
 			workedMs = Date.now() - entry.workingSince;
 			entry.workingSince = undefined;
 		}
