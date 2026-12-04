@@ -115,6 +115,8 @@ export class SessionIndex implements vscode.Disposable {
 	// Keyed by normPath(file).
 	private readonly cache = new Map<string, CacheEntry>();
 	private sorted: SessionInfo[] | undefined;
+	/** Every scanned session, superseded ones included; `continuations` walks this. */
+	private all: SessionInfo[] | undefined;
 	/** The first full scan; set once `ensure()` is called. */
 	private scanned: Promise<void> | undefined;
 	// Scans and flushes run one at a time, so a rescan never races the first scan.
@@ -175,7 +177,7 @@ export class SessionIndex implements vscode.Disposable {
 		if (rescan) dirty = await this.scan();
 		else for (const file of files) dirty = this.update(file) || dirty;
 		if (!dirty) return;
-		this.sorted = undefined;
+		this.invalidate();
 		this.changed.fire();
 	}
 
@@ -255,19 +257,39 @@ export class SessionIndex implements vscode.Disposable {
 	ensure(): Promise<void> {
 		this.scanned ??= this.run(async () => {
 			await this.scan();
-			this.sorted = undefined;
+			this.invalidate();
 		});
 		return this.scanned;
 	}
 
-	/** Every session scanned so far, empty ones included, most recently modified first. Await `ensure()` first. */
+	/**
+	 * Every session that is not superseded, empty ones included, most recently modified
+	 * first. Await `ensure()` first. omp moves a conversation to a new file when another
+	 * process held the old one; the old file stays on disk, so the sidebar shows only the
+	 * newest copy, like omp's own resume picker.
+	 */
 	list(): SessionInfo[] {
-		if (!this.sorted) {
-			this.sorted = [];
-			for (const { info } of this.cache.values()) if (info) this.sorted.push(info);
-			this.sorted.sort((a, b) => b.modified - a.modified);
-		}
-		return this.sorted;
+		if (!this.all) this.rebuild();
+		return this.sorted!;
+	}
+
+	/** All scanned sessions, superseded ones included, most recently modified first. */
+	private everything(): SessionInfo[] {
+		if (!this.all) this.rebuild();
+		return this.all!;
+	}
+
+	private rebuild(): void {
+		const all: SessionInfo[] = [];
+		for (const { info } of this.cache.values()) if (info) all.push(info);
+		all.sort((a, b) => b.modified - a.modified);
+		this.all = all;
+		const continued = new Set(all.map((s) => s.continuationOf));
+		this.sorted = all.filter((s) => !continued.has(s.id));
+	}
+
+	private invalidate(): void {
+		this.sorted = this.all = undefined;
 	}
 
 	/** Metadata for one session file; parses it when it is not indexed (e.g. never listed). */
@@ -291,7 +313,7 @@ export class SessionIndex implements vscode.Disposable {
 		if (!start) return [];
 		const bucket = normPath(path.dirname(file));
 		const byParent = new Map<string, SessionInfo[]>();
-		for (const s of this.list()) {
+		for (const s of this.everything()) {
 			if (!s.continuationOf || normPath(path.dirname(s.file)) !== bucket) continue;
 			const siblings = byParent.get(s.continuationOf);
 			if (siblings) siblings.push(s);

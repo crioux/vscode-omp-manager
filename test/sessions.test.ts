@@ -172,6 +172,22 @@ test("SessionIndex.continuations follows continuationOf links within the bucket,
 	}
 });
 
+test("SessionIndex lists the newest continuation instead of the files it superseded", async () => {
+	const root = path.join(tmp, "superseded");
+	const original = writeFile(path.join(root, "a", "1_orig.jsonl"), sessionLines({ id: "orig", title: "T", prompt: "hi" }));
+	writeFile(path.join(root, "a", "2_moved.jsonl"), sessionLines({ id: "moved", title: "T", continuationOf: "orig" }));
+	const index = new SessionIndex({ root, debounceMs: 50 });
+	try {
+		await index.ensure();
+		assert.deepEqual(index.list().map((s) => s.id), ["moved"]);
+		// A hidden file stays resolvable: resume follows it and delete/lease checks use its id.
+		assert.equal(index.find(original)?.id, "orig");
+		assert.deepEqual(index.continuations(original).map((s) => s.id), ["moved"]);
+	} finally {
+		index.dispose();
+	}
+});
+
 test("SessionIndex lists symlinked transcripts once and skips symlinked buckets", async (t) => {
 	const root = path.join(tmp, "links");
 	const elsewhere = writeFile(path.join(tmp, "links-target", "moved.jsonl"), sessionLines({ title: "Linked" }));
