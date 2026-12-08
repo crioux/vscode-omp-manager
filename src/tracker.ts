@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -26,6 +27,11 @@ const FOCUS_FILE = "focused.json";
 const ALIVE_SUFFIX = ".alive";
 /** Well inside the hook's five-second patience, and cheap enough to run per open session. */
 const HEARTBEAT_MS = 2000;
+/**
+ * A window that has not beaten for this long is gone. Must match the hook's `ALIVE_TIMEOUT_MS`:
+ * the hook exits by itself only while its event loop can run, and a pty nobody reads can block it.
+ */
+const HEARTBEAT_TIMEOUT_MS = 10_000;
 /** Commands that give a session its own editor group, or let the last one be shared. */
 const NEW_GROUP = "workbench.action.newGroupRight";
 const LOCK_GROUP = "workbench.action.lockEditorGroup";
@@ -158,6 +164,64 @@ function pidAlive(pid: number): boolean {
 	}
 }
 
+export interface OrphanedOmp {
+	/** The map record, removed once the process is ended. */
+	file: string;
+	aliveFile: string;
+	key: string;
+	pid: number;
+}
+
+/**
+ * omp processes whose window stopped beating. A crashed window leaves its ptys open in the
+ * shared pty host; omp blocks writing to a pty nobody reads, so its own hook cannot exit.
+ * Records written by hand-started omp (`pid-`) have no window to outlive and are skipped.
+ */
+export function orphanedOmp(dir: string, now: number): OrphanedOmp[] {
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch {
+		return [];
+	}
+	const found: OrphanedOmp[] = [];
+	for (const name of names) {
+		if (!name.endsWith(".json")) continue;
+		const key = name.slice(0, -".json".length);
+		if (key.startsWith(ADOPTED_PREFIX)) continue;
+		const file = path.join(dir, name);
+		let rec: MapRecord;
+		try {
+			rec = JSON.parse(fs.readFileSync(file, "utf8"));
+		} catch {
+			continue;
+		}
+		if (typeof rec.pid !== "number" || !pidAlive(rec.pid)) continue;
+		const aliveFile = path.join(dir, `${key}${ALIVE_SUFFIX}`);
+		let mtimeMs: number;
+		try {
+			mtimeMs = fs.statSync(aliveFile).mtimeMs;
+		} catch {
+			// No heartbeat to judge: a hand-installed hook, or a window that shut down on purpose.
+			continue;
+		}
+		if (now - mtimeMs <= HEARTBEAT_TIMEOUT_MS) continue;
+		found.push({ file, aliveFile, key, pid: rec.pid });
+	}
+	return found;
+}
+
+/** Whether `pid` runs this extension's hook: a stale record's pid may have been reused since. */
+function isOmpHookProcess(pid: number): boolean {
+	if (process.platform === "win32") return true; // no ps; the record's pid is the best evidence available
+	try {
+		const command = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 2000, windowsHide: true });
+		return command.includes("vscode-session-restore.js");
+	} catch {
+		return false;
+	}
+}
+
 function envKey(terminal: vscode.Terminal): string | undefined {
 	const opts = terminal.creationOptions;
 	const value = "env" in opts ? opts.env?.[TERMINAL_ENV] : undefined;
@@ -195,8 +259,8 @@ export class TerminalTracker implements vscode.Disposable {
 	private heartTimer: NodeJS.Timeout | undefined;
 	private warnedUnreported = false;
 	/**
-	 * Saved sessions awaiting an answer to the "ask" restore prompt. save() keeps them in
-	 * the saved list, so neither a pending nor a dismissed prompt forgets them.
+	 * Saved sessions awaiting an answer to the "ask" restore prompt, or skipped because another
+	 * omp process runs them. save() keeps them in the saved list, so neither case forgets them.
 	 */
 	private pendingRestore: SavedSession[] = [];
 	/** Session files (normalized) whose lease check is in flight, so a double click launches once. */
@@ -241,6 +305,7 @@ export class TerminalTracker implements vscode.Disposable {
 
 		const dir = terminalMapDir();
 		fs.mkdirSync(dir, { recursive: true });
+		this.reapOrphans(dir);
 		this.heartTimer = setInterval(() => this.beat(), HEARTBEAT_MS);
 		// Ids are handed out in creation order from 1, so the terminals already open take the first ones.
 		for (const terminal of vscode.window.terminals) this.noteTerminalId(terminal);
@@ -281,6 +346,38 @@ export class TerminalTracker implements vscode.Disposable {
 		this.save();
 		this.beat();
 		this.changed.fire();
+	}
+
+	/**
+	 * Ends omp left behind by a window that died, before restoring. The session is then free
+	 * to resume instead of being forked, and the pty host stops buffering output for a
+	 * terminal no renderer will ever show.
+	 */
+	private reapOrphans(dir: string): void {
+		for (const orphan of orphanedOmp(dir, Date.now())) {
+			if (!isOmpHookProcess(orphan.pid)) {
+				this.log.warn(`[${orphan.key.slice(0, 8)}] omp ${orphan.pid} outlived its window but is not this hook's; leaving it`);
+				continue;
+			}
+			this.log.warn(`[${orphan.key.slice(0, 8)}] ending omp ${orphan.pid}: its window is gone`);
+			try {
+				process.kill(orphan.pid, "SIGTERM");
+			} catch {
+				// Gone already.
+			}
+			fs.rmSync(orphan.file, { force: true });
+			fs.rmSync(orphan.aliveFile, { force: true });
+			// Blocked on a pty write, omp may never get to run its SIGTERM handling.
+			const timer = setTimeout(() => {
+				if (!pidAlive(orphan.pid)) return;
+				try {
+					process.kill(orphan.pid, "SIGKILL");
+				} catch {
+					// Gone between the check and the kill.
+				}
+			}, 2000);
+			timer.unref();
+		}
 	}
 
 	/** Keeps the hook's window-alive file fresh for every session this window launched. */
@@ -601,6 +698,13 @@ export class TerminalTracker implements vscode.Disposable {
 			for (const s of sessions) {
 				// A session may have been opened by hand while the "ask" prompt waited.
 				if (this.openSessions().has(normPath(s.sessionFile))) continue;
+				// Another window may still run it: opening it here would fork the conversation.
+				const info = this.index.find(s.sessionFile);
+				if (info && (await this.isLeased([info.id, ...this.index.continuations(s.sessionFile).map((c) => c.id)]))) {
+					this.pendingRestore.push(s);
+					this.log.warn(`Not restoring ${s.sessionFile}: another omp process is running it`);
+					continue;
+				}
 				const terminal = await this.launch({ cwd: s.cwd, sessionFile: s.sessionFile }, continueTurns);
 				const spawned = await Promise.race([terminal.processId.then(() => true), sleep(SPAWN_WAIT_MS).then(() => false)]);
 				if (!spawned) this.log.warn(`No process ${SPAWN_WAIT_MS}ms after restoring ${s.sessionFile}; restoring the next session`);

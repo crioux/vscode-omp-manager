@@ -542,6 +542,8 @@ export function workspaceSessions(index: SessionIndex): SessionInfo[] {
 export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Disposable {
 	private view: vscode.WebviewView | undefined;
 	private sessionsDirty = true;
+	/** The last posted session list, minus its times: live sessions rewrite those every second. */
+	private lastSessions: string | undefined;
 	private usageTimer: NodeJS.Timeout | undefined;
 	private readonly subs: vscode.Disposable[] = [];
 
@@ -575,6 +577,7 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
 	resolveWebviewView(view: vscode.WebviewView): void {
 		this.view = view;
+		this.lastSessions = undefined;
 		const nonce = crypto.randomBytes(16).toString("base64");
 		view.webview.options = { enableScripts: true };
 		view.webview.html = `<!DOCTYPE html><html><head><meta charset="UTF-8">
@@ -600,6 +603,7 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 		});
 		view.onDidDispose(() => {
 			this.view = undefined;
+			this.lastSessions = undefined;
 			this.scheduleUsage();
 		});
 		this.scheduleUsage();
@@ -664,7 +668,15 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 			items.push(item);
 		}
 		// The webview renders group members in list order, so hand it the manual order.
-		void this.view.webview.postMessage({ type: "sessions", items: this.groups.order(items, (s) => s.id), groupBy, groups: this.groups.groups() });
+		const ordered = this.groups.order(items, (s) => s.id);
+		const groups = this.groups.groups();
+		// A running omp rewrites its session file about once a second, which changes only the
+		// row's time. Rebuilding the whole list for that churns the renderer, so skip it: the
+		// webview's minute timer refreshes the times, and any other change posts again.
+		const signature = JSON.stringify({ items: ordered.map(({ time: _time, ...rest }) => rest), groupBy, groups });
+		if (signature === this.lastSessions) return;
+		this.lastSessions = signature;
+		void this.view.webview.postMessage({ type: "sessions", items: ordered, groupBy, groups });
 	}
 
 	/** Applies a header drag: `id` lands before or after `over` in the manual order. */

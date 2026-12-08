@@ -258,15 +258,20 @@ export class SessionGroups implements vscode.Disposable {
 	}
 
 	/**
-	 * Applies a drag's order to a group's sessions. `ids` must name every member exactly once;
-	 * a stale list (a session left meanwhile) is ignored.
+	 * Applies a drag's order to a group's sessions. `ids` names the ones the sidebar showed,
+	 * in their new order; a member it leaves out (another workspace, a superseded session, or
+	 * over the row cap) keeps its place. An id that is not a member is stale, and nothing moves.
 	 */
 	reorderInGroup(groupId: string, ids: readonly string[]): void {
 		const state = this.load();
 		if (!state.groups.some((g) => g.id === groupId)) return;
-		const members = new Set(Object.entries(state.members).filter(([, g]) => g === groupId).map(([id]) => id));
-		if (ids.length !== members.size || !ids.every((id) => members.has(id))) return;
-		ids.forEach((id, index) => (state.order[id] = index));
+		const members = Object.entries(state.members).filter(([, g]) => g === groupId).map(([id]) => id);
+		const given = new Set(ids);
+		if (!ids.length || given.size !== ids.length || !ids.every((id) => members.includes(id))) return;
+		const current = members.sort((a, b) => (state.order[a] ?? Number.MAX_SAFE_INTEGER) - (state.order[b] ?? Number.MAX_SAFE_INTEGER));
+		let next = 0;
+		// The dragged rows land in the slots their members occupied; everyone else stays put.
+		current.map((id) => (given.has(id) ? ids[next++] : id)).forEach((id, index) => (state.order[id] = index));
 		this.save();
 	}
 

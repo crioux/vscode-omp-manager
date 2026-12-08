@@ -97,8 +97,11 @@ test("a group keeps the order its sessions were dragged into", () => {
 	assert.deepEqual(groups.order(["s3", "s1", "s2"], (id) => id), ["s1", "s2", "s3"], "assignment order");
 	groups.reorderInGroup(a.id, ["s3", "s1", "s2"]);
 	assert.deepEqual(groups.order(["s1", "s2", "s3"], (id) => id), ["s3", "s1", "s2"]);
-	groups.reorderInGroup(a.id, ["s3", "s1"]);
-	assert.deepEqual(groups.order(["s1", "s2", "s3"], (id) => id), ["s3", "s1", "s2"], "a stale list changes nothing");
+	// The sidebar lists only the sessions it shows; a member it cannot see keeps its place.
+	groups.reorderInGroup(a.id, ["s1", "s3"]);
+	assert.deepEqual(groups.order(["s1", "s2", "s3"], (id) => id), ["s1", "s3", "s2"]);
+	groups.reorderInGroup(a.id, ["s3", "gone"]);
+	assert.deepEqual(groups.order(["s1", "s2", "s3"], (id) => id), ["s1", "s3", "s2"], "a stale list changes nothing");
 });
 
 test("deleting a group sends its sessions back to their default place", () => {

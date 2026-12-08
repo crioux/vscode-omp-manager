@@ -7,7 +7,7 @@ import * as vscode from "vscode";
 import { anyHeld, leaseHeld } from "../src/lease";
 import type { SessionIndex, SessionInfo } from "../src/sessions";
 import { SessionGroups } from "../src/sessionGroups";
-import { type LaunchOptions, TerminalTracker } from "../src/tracker";
+import { type LaunchOptions, orphanedOmp, TerminalTracker } from "../src/tracker";
 
 /** State and controls the VS Code stub in `setup.ts` exposes. */
 interface StubTesting {
@@ -186,6 +186,51 @@ test("terminalOf finds an open omp terminal by the session id or the omp pid its
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("orphanedOmp finds sessions whose window stopped beating, not fresh, hand-started, or dead ones", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-orphans-"));
+	const now = Date.now();
+	const record = (key: string, pid: number) => fs.writeFileSync(path.join(dir, `${key}.json`), JSON.stringify({ pid, sessionFile: OLD }));
+	const alive = (key: string, mtimeMs: number) => {
+		const file = path.join(dir, `${key}.alive`);
+		fs.writeFileSync(file, "");
+		fs.utimesSync(file, mtimeMs / 1000, mtimeMs / 1000);
+	};
+	try {
+		record("fresh", process.pid);
+		alive("fresh", now - 1000);
+		record("stale", process.pid);
+		alive("stale", now - 60_000);
+		record("no-heartbeat", process.pid);
+		record("dead", 4_000_000);
+		alive("dead", now - 60_000);
+		record("pid-123", process.pid);
+		alive("pid-123", now - 60_000);
+		assert.deepEqual(
+			orphanedOmp(dir, now).map((o) => o.key),
+			["stale"],
+		);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("restore launches a free session and leaves a held one for the next start", async () => {
+	const { t, asked, launched } = tracker(async () => true);
+	const inner = t as unknown as {
+		restore(sessions: { sessionFile: string; cwd?: string }[]): Promise<void>;
+		pendingRestore: unknown[];
+	};
+	await inner.restore([{ sessionFile: OLD, cwd: "C:\\work" }]);
+	assert.deepEqual(asked, [["old-id", "new-id"]], "asks about the file and the copies it went on in");
+	assert.deepEqual(launched, [], "no second omp on a conversation another one runs");
+	assert.deepEqual(inner.pendingRestore, [{ sessionFile: OLD, cwd: "C:\\work" }], "kept for the next start");
+
+	const free = tracker(async () => false);
+	Object.assign(free.t, { launch: async (opts: LaunchOptions) => (free.launched.push(opts), { processId: Promise.resolve(1) }) });
+	await (free.t as unknown as { restore(sessions: { sessionFile: string; cwd?: string }[]): Promise<void> }).restore([{ sessionFile: OLD, cwd: "C:\\work" }]);
+	assert.deepEqual(free.launched, [{ cwd: "C:\\work", sessionFile: OLD }]);
 });
 
 test("terminal title sync writes nothing while the setting is off", async () => {
