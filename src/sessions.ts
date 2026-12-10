@@ -333,6 +333,24 @@ export class SessionIndex implements vscode.Disposable {
 		return copies.sort((a, b) => b.modified - a.modified);
 	}
 
+	/**
+	 * Ids of the sessions `file`'s conversation came from, nearest first: its `continuationOf`
+	 * chain within its bucket. Before the first scan only the direct predecessor is known.
+	 */
+	predecessors(file: string): string[] {
+		let next = this.find(file)?.continuationOf;
+		if (!next) return [];
+		const bucket = normPath(path.dirname(file));
+		const byId = new Map<string, SessionInfo>();
+		for (const s of this.everything()) if (normPath(path.dirname(s.file)) === bucket) byId.set(s.id, s);
+		const ids: string[] = [];
+		while (next && !ids.includes(next)) {
+			ids.push(next);
+			next = byId.get(next)?.continuationOf;
+		}
+		return ids;
+	}
+
 	dispose(): void {
 		clearTimeout(this.debounce);
 		this.watcher?.close();

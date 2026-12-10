@@ -8,6 +8,7 @@ import type { TerminalTracker } from "../src/tracker";
 function model(): SessionGroups {
 	const store = new Map<string, unknown>();
 	const ctx = {
+		globalState: { get: () => undefined, update: async () => {} },
 		workspaceState: {
 			get: (key: string) => store.get(key),
 			update: async (key: string, value: unknown) => void store.set(key, value),

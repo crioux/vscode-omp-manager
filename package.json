@@ -353,6 +353,11 @@
             "default": "editor",
             "markdownDescription": "Where omp sessions open. VS Code starts an `editor` terminal only once its tab is laid out, so it can appear a moment later than a `panel` one, and restored sessions open one after another."
           },
+          "omp.terminalHyperlinks": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "Let omp draw clickable OSC 8 hyperlinks (file paths, URLs in replies, the status line's pull request). Off by default: VS Code's terminal keeps an internal marker every time a link without an `id` is redrawn, omp redraws such links on every frame, and a long-running session builds up enough markers to freeze the window ([xterm.js#6303](https://github.com/xtermjs/xterm.js/issues/6303), [vscode#309782](https://github.com/microsoft/vscode/issues/309782)). Off launches omp with `PI_NO_HYPERLINKS=1`; VS Code still links plain file paths and URLs it finds in the output. Applies to sessions launched after the change."
+          },
           "omp.terminalSessionTitle": {
             "type": "boolean",
             "default": false,

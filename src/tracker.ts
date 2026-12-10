@@ -17,6 +17,8 @@ export const TERMINAL_ENV = "OMP_VSCODE_TERMINAL";
  */
 const BARE_TITLE_ENV = "OMP_VSCODE_BARE_TITLE";
 const TITLE_COLLAPSE_ENV = "OMP_VSCODE_TITLE_COLLAPSE";
+/** omp's own opt-out from OSC 8 hyperlinks; see `omp.terminalHyperlinks`. */
+const NO_HYPERLINKS_ENV = "PI_NO_HYPERLINKS";
 /** Which omp terminal has the keyboard, for collapsing the other tabs. Must match the hook. */
 const FOCUS_FILE = "focused.json";
 /**
@@ -32,6 +34,14 @@ const HEARTBEAT_MS = 2000;
  * the hook exits by itself only while its event loop can run, and a pty nobody reads can block it.
  */
 const HEARTBEAT_TIMEOUT_MS = 10_000;
+/**
+ * The window looks for orphans this often, in heartbeats. A window that died just before this
+ * one started still had a fresh heartbeat at startup; this catches it once that goes stale.
+ */
+const REAP_EVERY_BEATS = 5;
+/** How long an orphan gets to exit on SIGTERM, then on SIGKILL. */
+const REAP_TERM_MS = 2000;
+const REAP_KILL_MS = 3000;
 /** Commands that give a session its own editor group, or let the last one be shared. */
 const NEW_GROUP = "workbench.action.newGroupRight";
 const LOCK_GROUP = "workbench.action.lockEditorGroup";
@@ -222,6 +232,16 @@ function isOmpHookProcess(pid: number): boolean {
 	}
 }
 
+/** Resolves true once none of `pids` is alive, or false after `timeoutMs`. */
+async function exited(pids: readonly number[], timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (pids.some(pidAlive)) {
+		if (Date.now() >= deadline) return false;
+		await sleep(100);
+	}
+	return true;
+}
+
 function envKey(terminal: vscode.Terminal): string | undefined {
 	const opts = terminal.creationOptions;
 	const value = "env" in opts ? opts.env?.[TERMINAL_ENV] : undefined;
@@ -259,10 +279,20 @@ export class TerminalTracker implements vscode.Disposable {
 	private heartTimer: NodeJS.Timeout | undefined;
 	private warnedUnreported = false;
 	/**
-	 * Saved sessions awaiting an answer to the "ask" restore prompt, or skipped because another
-	 * omp process runs them. save() keeps them in the saved list, so neither case forgets them.
+	 * Saved sessions awaiting an answer to the "ask" restore prompt. save() keeps them in
+	 * the saved list, so neither a pending nor a dismissed prompt forgets them.
 	 */
 	private pendingRestore: SavedSession[] = [];
+	/**
+	 * Saved sessions restore skipped because another omp process held them. When that omp
+	 * belongs to a window that just died, the reaper ends it once its heartbeat goes stale and
+	 * restores these. save() keeps them, so a held session is never forgotten.
+	 */
+	private held: SavedSession[] = [];
+	private reaping = false;
+	/** A reap ended some omp since the held sessions were last tried. */
+	private heldFreed = false;
+	private beats = 0;
 	/** Session files (normalized) whose lease check is in flight, so a double click launches once. */
 	private readonly checking = new Set<string>();
 	private readonly changed = new vscode.EventEmitter<void>();
@@ -305,8 +335,12 @@ export class TerminalTracker implements vscode.Disposable {
 
 		const dir = terminalMapDir();
 		fs.mkdirSync(dir, { recursive: true });
-		this.reapOrphans(dir);
-		this.heartTimer = setInterval(() => this.beat(), HEARTBEAT_MS);
+		await this.reapOrphans(dir);
+		this.heartTimer = setInterval(() => {
+			this.beat();
+			// A window that died moments before this one started still had a fresh heartbeat.
+			if (++this.beats % REAP_EVERY_BEATS === 0) void this.reapAndRestore();
+		}, HEARTBEAT_MS);
 		// Ids are handed out in creation order from 1, so the terminals already open take the first ones.
 		for (const terminal of vscode.window.terminals) this.noteTerminalId(terminal);
 		this.disposables.push(
@@ -336,6 +370,8 @@ export class TerminalTracker implements vscode.Disposable {
 		}
 
 		const saved = this.ctx.workspaceState.get<SavedSession[]>(STATE_KEY) ?? [];
+		// A workspace VS Code gave new storage (an untitled one saved to a file) has lost its groups.
+		for (const s of saved) this.rejoinGroup(s.sessionFile);
 		const open = this.openSessions();
 		// Grouped sessions come back in their groups' order, so the tabs land in that order.
 		const ordered = this.groups?.order(saved, (s) => this.index.find(s.sessionFile)?.id) ?? saved;
@@ -349,11 +385,14 @@ export class TerminalTracker implements vscode.Disposable {
 	}
 
 	/**
-	 * Ends omp left behind by a window that died, before restoring. The session is then free
-	 * to resume instead of being forked, and the pty host stops buffering output for a
-	 * terminal no renderer will ever show.
+	 * Ends omp left behind by a window that died, and resolves once they are gone. A dead
+	 * window's ptys stay open in the shared pty host, which stops reading them: omp then blocks
+	 * writing its output and its own heartbeat check never runs. Ending it frees the session to
+	 * resume instead of being forked, and the pty host stops buffering output nobody will see.
+	 * Returns the pids that were ended.
 	 */
-	private reapOrphans(dir: string): void {
+	private async reapOrphans(dir: string): Promise<number[]> {
+		const ended: number[] = [];
 		for (const orphan of orphanedOmp(dir, Date.now())) {
 			if (!isOmpHookProcess(orphan.pid)) {
 				this.log.warn(`[${orphan.key.slice(0, 8)}] omp ${orphan.pid} outlived its window but is not this hook's; leaving it`);
@@ -367,16 +406,39 @@ export class TerminalTracker implements vscode.Disposable {
 			}
 			fs.rmSync(orphan.file, { force: true });
 			fs.rmSync(orphan.aliveFile, { force: true });
-			// Blocked on a pty write, omp may never get to run its SIGTERM handling.
-			const timer = setTimeout(() => {
-				if (!pidAlive(orphan.pid)) return;
+			ended.push(orphan.pid);
+		}
+		if (!ended.length) return ended;
+		// Blocked on a pty write, omp may never get to run its SIGTERM handling.
+		if (!(await exited(ended, REAP_TERM_MS))) {
+			for (const pid of ended) {
 				try {
-					process.kill(orphan.pid, "SIGKILL");
+					process.kill(pid, "SIGKILL");
 				} catch {
 					// Gone between the check and the kill.
 				}
-			}, 2000);
-			timer.unref();
+			}
+			if (!(await exited(ended, REAP_KILL_MS))) this.log.warn(`omp ${ended.filter(pidAlive).join(", ")} did not exit; its session stays held`);
+		}
+		return ended;
+	}
+
+	/** Reaps orphans, then restores the saved sessions they held. */
+	private async reapAndRestore(): Promise<void> {
+		if (this.reaping) return;
+		this.reaping = true;
+		try {
+			if ((await this.reapOrphans(terminalMapDir())).length) this.heldFreed = true;
+			// A startup restore still running adds its held sessions when it ends; the next tick tries them.
+			if (!this.heldFreed || !this.held.length || this.restoring) return;
+			this.heldFreed = false;
+			const retry = this.held;
+			this.held = [];
+			await this.restore(retry);
+			this.save();
+			this.changed.fire();
+		} finally {
+			this.reaping = false;
 		}
 	}
 
@@ -538,6 +600,8 @@ export class TerminalTracker implements vscode.Disposable {
 		try {
 			const ids = [info.id, ...this.index.continuations(sessionFile).map((c) => c.id)];
 			if (!(await this.isLeased(ids))) return true;
+			// The holder may be an orphan of a window that died: end it rather than fork its session.
+			if ((await this.reapOrphans(terminalMapDir())).length && !(await this.isLeased(ids))) return true;
 			const fork = "Open a fork";
 			const answer = await vscode.window.showWarningMessage(
 				"This session is open in another omp process.",
@@ -575,6 +639,8 @@ export class TerminalTracker implements vscode.Disposable {
 		const inPanel = location === "panel";
 		const sessionTitle = cfg.get<boolean>("terminalSessionTitle", false);
 		const titleCollapse = cfg.get<string>("terminalTitleCollapse", "none");
+		// Its group decides the tab's colour and editor group, so a resumed session rejoins it first.
+		this.rejoinGroup(opts.sessionFile);
 		const sessionId = opts.sessionFile ? this.index.find(opts.sessionFile)?.id : undefined;
 		const sessionGroup = sessionId ? this.groups?.groupOf(sessionId) : undefined;
 		const groupMode = cfg.get<string>("terminalTabGroup", "new");
@@ -599,6 +665,11 @@ export class TerminalTracker implements vscode.Disposable {
 		if (cfg.get<string>("agentDir")?.trim()) env.PI_CODING_AGENT_DIR = agentDir();
 		// After the merge, so the launch's own title choice wins over a user's `omp.env` copy.
 		if (sessionTitle) env[BARE_TITLE_ENV] = "1";
+		// VS Code's xterm adds a marker each time an OSC 8 link without an `id` is drawn, and frees
+		// it only when its row leaves the scrollback. omp redraws such links (its status line's pull
+		// request, URLs in replies) every frame; every scrolled line then costs time in proportion to
+		// the pile-up, and freeing it is quadratic, until the window hangs.
+		if (!cfg.get<boolean>("terminalHyperlinks", false)) env[NO_HYPERLINKS_ENV] = "1";
 		// Shortening needs the title in the tab, which the session title setting provides.
 		if (sessionTitle && (titleCollapse === "initials" || titleCollapse === "ellipsis")) env[TITLE_COLLAPSE_ENV] = titleCollapse;
 
@@ -701,7 +772,7 @@ export class TerminalTracker implements vscode.Disposable {
 				// Another window may still run it: opening it here would fork the conversation.
 				const info = this.index.find(s.sessionFile);
 				if (info && (await this.isLeased([info.id, ...this.index.continuations(s.sessionFile).map((c) => c.id)]))) {
-					this.pendingRestore.push(s);
+					this.held.push(s);
 					this.log.warn(`Not restoring ${s.sessionFile}: another omp process is running it`);
 					continue;
 				}
@@ -808,6 +879,8 @@ export class TerminalTracker implements vscode.Disposable {
 		if (!moved && previous === state) return;
 		entry.sessionFile = rec.sessionFile;
 		entry.cwd = cwd;
+		// A resumed session, or the new file omp moved a conversation to, takes its group back.
+		if (moved) this.rejoinGroup(rec.sessionFile);
 
 		// Working time spans both busy states: processing, and waiting on subagents.
 		let workedMs: number | undefined;
@@ -826,6 +899,13 @@ export class TerminalTracker implements vscode.Disposable {
 			if (workedMs !== undefined) change.workedMs = workedMs;
 			this.stateChanged.fire(change);
 		}
+	}
+
+	/** Puts the session in `sessionFile` back in its group; see {@link SessionGroups.rejoin}. */
+	private rejoinGroup(sessionFile: string | undefined): void {
+		if (!this.groups || !sessionFile) return;
+		const id = this.index.find(sessionFile)?.id;
+		if (id) this.groups.rejoin(id, this.index.predecessors(sessionFile));
 	}
 
 	private noteTerminalId(terminal: vscode.Terminal): void {
@@ -862,9 +942,13 @@ export class TerminalTracker implements vscode.Disposable {
 		if (this.restoring) return;
 		const list: SavedSession[] = [];
 		for (const t of this.tracked) if (t.sessionFile) list.push({ sessionFile: t.sessionFile, cwd: t.cwd });
-		// Sessions still awaiting the restore prompt go after the open ones.
+		// Sessions awaiting the restore prompt, or held by another omp, go after the open ones.
 		const saved = new Set(list.map((s) => normPath(s.sessionFile)));
-		for (const s of this.pendingRestore) if (!saved.has(normPath(s.sessionFile))) list.push(s);
+		for (const s of [...this.pendingRestore, ...this.held]) {
+			if (saved.has(normPath(s.sessionFile))) continue;
+			saved.add(normPath(s.sessionFile));
+			list.push(s);
+		}
 		void this.ctx.workspaceState.update(STATE_KEY, list);
 	}
 

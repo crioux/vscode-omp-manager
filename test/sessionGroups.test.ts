@@ -3,20 +3,80 @@ import { test } from "node:test";
 import * as vscode from "vscode";
 import { colorLabel, GROUP_COLORS, GROUPS_KEY, SessionGroups } from "../src/sessionGroups";
 
-/** A groups model over an in-memory memento, as workspaceState gives it. */
-function model() {
+/** An in-memory memento, as workspaceState and globalState give it. */
+function memento() {
 	const store = new Map<string, unknown>();
-	const ctx = {
-		workspaceState: {
-			get: (key: string) => store.get(key),
-			update: async (key: string, value: unknown) => {
-				if (value === undefined) store.delete(key);
-				else store.set(key, value);
-			},
+	return {
+		store,
+		get: (key: string) => store.get(key),
+		update: async (key: string, value: unknown) => {
+			if (value === undefined) store.delete(key);
+			else store.set(key, value);
 		},
-	} as unknown as vscode.ExtensionContext;
-	return { groups: new SessionGroups(ctx), store };
+	};
 }
+
+/** A groups model over its own workspace state; workspaces given the same `global` share it, as windows do. */
+function model(global = memento()) {
+	const workspace = memento();
+	const ctx = { workspaceState: workspace, globalState: global } as unknown as vscode.ExtensionContext;
+	return { groups: new SessionGroups(ctx), store: workspace.store, global };
+}
+
+test("a workspace given new storage gets its groups back, in order, as its sessions resume", () => {
+	const before = model();
+	const a = before.groups.create("Alpha")!;
+	const b = before.groups.create("Beta")!;
+	for (const id of ["a1", "a2", "a3"]) before.groups.assign(id, a.id);
+	before.groups.assign("b1", b.id);
+	before.groups.reorderInGroup(a.id, ["a3", "a1", "a2"]);
+	before.groups.setSessionColor("a1", "terminal.ansiRed");
+
+	// The untitled workspace was saved to a file: same windows, empty workspace state.
+	const after = model(before.global);
+	// Sessions come back in any order; the groups still land in their old order.
+	for (const id of ["b1", "a2", "a1", "a3"]) assert.equal(after.groups.rejoin(id), true, id);
+	assert.deepEqual(after.groups.groups().map((g) => [g.name, g.color]), [["Alpha", a.color], ["Beta", b.color]]);
+	assert.deepEqual(after.groups.order(["a1", "b1", "a2", "a3"], (id) => id), ["a3", "a1", "a2", "b1"]);
+	assert.equal(after.groups.colorOf("a1"), "terminal.ansiRed", "its own colour too");
+	assert.equal(after.groups.rejoin("never-grouped"), false);
+});
+
+test("groups saved before sessions were remembered are recorded on first read", () => {
+	const old = model();
+	old.groups.assign("s1", old.groups.create("Alpha")!.id);
+	// As written by a version that kept no global record.
+	old.global.store.clear();
+	const ctx = { workspaceState: { get: (key: string) => old.store.get(key), update: async () => {} }, globalState: old.global } as unknown as vscode.ExtensionContext;
+	assert.equal(new SessionGroups(ctx).groupOf("s1")?.name, "Alpha");
+	const fresh = model(old.global);
+	assert.equal(fresh.groups.rejoin("s1"), true);
+	assert.equal(fresh.groups.groupOf("s1")?.name, "Alpha");
+});
+
+test("a session that was ungrouped does not rejoin, and a grouped one stays where it is", () => {
+	const first = model();
+	const a = first.groups.create("Alpha")!;
+	first.groups.assign("s1", a.id);
+	first.groups.assign("s2", a.id);
+	first.groups.unassign("s1");
+	const other = model(first.global);
+	assert.equal(other.groups.rejoin("s1"), false, "ungrouping forgets it everywhere");
+	other.groups.assign("s2", other.groups.create("Mine")!.id);
+	assert.equal(other.groups.rejoin("s2"), false);
+	assert.equal(other.groups.groupOf("s2")?.name, "Mine");
+});
+
+test("the file omp moved a conversation to takes the old session's place in its group", () => {
+	const { groups } = model();
+	const a = groups.create("Alpha")!;
+	for (const id of ["s1", "old", "s3"]) groups.assign(id, a.id);
+	groups.setSessionColor("old", "terminal.ansiBlue");
+	assert.equal(groups.rejoin("new", ["old"]), true);
+	assert.equal(groups.groupOf("old"), undefined, "the superseded file leaves the group");
+	assert.deepEqual(groups.order(["s3", "new", "s1"], (id) => id), ["s1", "new", "s3"]);
+	assert.equal(groups.colorOf("new"), "terminal.ansiBlue");
+});
 
 test("a new group takes the next unused colour and renamed groups keep theirs", () => {
 	const { groups } = model();
@@ -132,6 +192,7 @@ test("groups keep their manual order, and saved sessions come back in it", () =>
 test("the model survives a restart", () => {
 	const store = new Map<string, unknown>();
 	const ctx = {
+		globalState: { get: () => undefined, update: async () => {} },
 		workspaceState: {
 			get: (key: string) => store.get(key),
 			update: async (key: string, value: unknown) => void store.set(key, value),

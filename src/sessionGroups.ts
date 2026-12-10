@@ -4,7 +4,9 @@ import * as vscode from "vscode";
 /**
  * Session groups: named, coloured buckets that hold sessions whether they are open or not,
  * in a manual order the user arranges. Persisted per workspace so a restart reopens the
- * sessions in the same order.
+ * sessions in the same order. Each grouped session is also remembered across workspaces, so
+ * it rejoins its group when VS Code gives the workspace new storage (an untitled workspace
+ * saved to a file) or another window resumes it.
  */
 export interface SessionGroup {
 	id: string;
@@ -25,6 +27,19 @@ interface StoredGroups {
 }
 
 export const GROUPS_KEY = "omp.sessionGroups";
+/** Global state: the group each session was last in, from whichever workspace grouped it. */
+export const REMEMBERED_KEY = "omp.sessionGroupsBySession";
+
+interface RememberedSession {
+	group: SessionGroup;
+	order?: number;
+	color?: string;
+}
+interface Remembered {
+	sessions: Record<string, RememberedSession>;
+	/** Group ids in the manual order the workspaces gave them. */
+	groups: string[];
+}
 
 /**
  * Theme colour ids that also work as `TerminalOptions.color`, so a session's tab can carry
@@ -71,6 +86,8 @@ export function colorLabel(id: string): string {
 export class SessionGroups implements vscode.Disposable {
 	private state: StoredGroups = emptyGroups();
 	private loaded = false;
+	/** Sessions this workspace had grouped when it last saved, so ungrouping one forgets it globally too. */
+	private known = new Set<string>();
 	private readonly changed = new vscode.EventEmitter<void>();
 	readonly onDidChange = this.changed.event;
 
@@ -82,14 +99,92 @@ export class SessionGroups implements vscode.Disposable {
 			this.state = stored && Array.isArray(stored.groups)
 				? { groups: stored.groups, members: stored.members ?? {}, colors: stored.colors ?? {}, order: stored.order ?? {} }
 				: emptyGroups();
+			this.known = new Set(Object.keys(this.state.members));
 			this.loaded = true;
+			// Groups made before sessions were remembered, or in another window since: record them now,
+			// before VS Code can move this workspace to new storage.
+			if (this.known.size) this.remember();
 		}
 		return this.state;
 	}
 
+	private remembered(): Remembered {
+		const stored = this.ctx.globalState.get<Remembered>(REMEMBERED_KEY);
+		return { sessions: { ...(stored?.sessions ?? {}) }, groups: [...(stored?.groups ?? [])] };
+	}
+
 	private save(): void {
 		void this.ctx.workspaceState.update(GROUPS_KEY, this.state);
+		this.remember();
 		this.changed.fire();
+	}
+
+	/** Records every grouped session of this workspace globally, and forgets the ones it ungrouped. */
+	private remember(): void {
+		const state = this.state;
+		const remembered = this.remembered();
+		for (const id of this.known) if (!state.members[id]) delete remembered.sessions[id];
+		for (const [id, groupId] of Object.entries(state.members)) {
+			const group = state.groups.find((g) => g.id === groupId);
+			if (!group) continue;
+			const entry: RememberedSession = { group: { ...group } };
+			if (state.order[id] !== undefined) entry.order = state.order[id];
+			if (state.colors[id]) entry.color = state.colors[id];
+			remembered.sessions[id] = entry;
+		}
+		this.known = new Set(Object.keys(state.members));
+		// This workspace's groups take the places they already held, in this workspace's order;
+		// groups new to the list go last, and groups no session remembers drop out.
+		const mine = state.groups.map((g) => g.id);
+		const placed = mine.filter((id) => remembered.groups.includes(id));
+		let next = 0;
+		const order = remembered.groups.map((id) => (mine.includes(id) ? placed[next++] : id));
+		const used = new Set(Object.values(remembered.sessions).map((s) => s.group.id));
+		remembered.groups = [...order, ...mine.filter((id) => !placed.includes(id))].filter((id) => used.has(id));
+		void this.ctx.globalState.update(REMEMBERED_KEY, remembered);
+	}
+
+	/**
+	 * Puts a session back in the group it had. `predecessors` are the sessions its conversation
+	 * came from, nearest first: when omp moved it to a new file, the new id takes the old one's
+	 * place in this workspace. Otherwise the group any workspace last recorded for it, or for a
+	 * predecessor, is recreated here with its name, colour, and place among the groups. A session
+	 * already in a group, or never grouped, stays as it is. Returns whether it joined one.
+	 */
+	rejoin(sessionId: string, predecessors: readonly string[] = []): boolean {
+		const state = this.load();
+		if (state.members[sessionId]) return false;
+		const previous = predecessors.find((id) => state.members[id]);
+		if (previous) {
+			state.members[sessionId] = state.members[previous];
+			if (state.order[previous] !== undefined) state.order[sessionId] = state.order[previous];
+			if (state.colors[previous]) state.colors[sessionId] = state.colors[previous];
+			delete state.members[previous];
+			delete state.order[previous];
+			delete state.colors[previous];
+			this.save();
+			return true;
+		}
+		const remembered = this.remembered();
+		const entry = [sessionId, ...predecessors].map((id) => remembered.sessions[id]).find(Boolean);
+		if (!entry) return false;
+		const name = entry.group.name.toLowerCase();
+		let group = state.groups.find((g) => g.id === entry.group.id) ?? state.groups.find((g) => g.name.toLowerCase() === name);
+		if (!group) {
+			group = { ...entry.group };
+			// Keep the remembered order of the groups: land before the first one remembered after it.
+			const rank = (id: string) => {
+				const at = remembered.groups.indexOf(id);
+				return at < 0 ? Number.MAX_SAFE_INTEGER : at;
+			};
+			const at = state.groups.findIndex((g) => rank(g.id) > rank(entry.group.id));
+			state.groups.splice(at < 0 ? state.groups.length : at, 0, group);
+		}
+		state.members[sessionId] = group.id;
+		if (entry.order !== undefined) state.order[sessionId] = entry.order;
+		if (entry.color) state.colors[sessionId] = entry.color;
+		this.save();
+		return true;
 	}
 
 	/** Groups in the user's manual order. */

@@ -1,4 +1,6 @@
 import assert = require("node:assert/strict");
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -63,6 +65,7 @@ const session = (file: string, id: string) => ({ file, id }) as SessionInfo;
 const index = {
 	find: (file: string) => (file === OLD ? session(OLD, "old-id") : file === NEW ? session(NEW, "new-id") : undefined),
 	continuations: (file: string) => (file === OLD ? [session(NEW, "new-id")] : []),
+	predecessors: (file: string) => (file === NEW ? ["old-id"] : []),
 } as unknown as SessionIndex;
 
 const prompts: unknown[][] = [];
@@ -83,7 +86,8 @@ afterEach(() => {
 function tracker(isLeased: (ids: readonly string[]) => Promise<boolean>) {
 	const asked: (readonly string[])[] = [];
 	const launched: LaunchOptions[] = [];
-	const t = new TerminalTracker({} as vscode.ExtensionContext, "hook.ts", index, (ids) => {
+	const ctx = { workspaceState: { get: () => undefined, update: async () => {} } } as unknown as vscode.ExtensionContext;
+	const t = new TerminalTracker(ctx, "hook.ts", index, (ids) => {
 		asked.push(ids);
 		return isLeased(ids);
 	});
@@ -220,17 +224,85 @@ test("restore launches a free session and leaves a held one for the next start",
 	const { t, asked, launched } = tracker(async () => true);
 	const inner = t as unknown as {
 		restore(sessions: { sessionFile: string; cwd?: string }[]): Promise<void>;
-		pendingRestore: unknown[];
+		held: unknown[];
 	};
 	await inner.restore([{ sessionFile: OLD, cwd: "C:\\work" }]);
 	assert.deepEqual(asked, [["old-id", "new-id"]], "asks about the file and the copies it went on in");
 	assert.deepEqual(launched, [], "no second omp on a conversation another one runs");
-	assert.deepEqual(inner.pendingRestore, [{ sessionFile: OLD, cwd: "C:\\work" }], "kept for the next start");
+	assert.deepEqual(inner.held, [{ sessionFile: OLD, cwd: "C:\\work" }], "kept for a retry and the next start");
 
 	const free = tracker(async () => false);
 	Object.assign(free.t, { launch: async (opts: LaunchOptions) => (free.launched.push(opts), { processId: Promise.resolve(1) }) });
 	await (free.t as unknown as { restore(sessions: { sessionFile: string; cwd?: string }[]): Promise<void> }).restore([{ sessionFile: OLD, cwd: "C:\\work" }]);
 	assert.deepEqual(free.launched, [{ cwd: "C:\\work", sessionFile: OLD }]);
+});
+
+test("an omp whose window died after this one started is ended, and the session it held is restored", { skip: process.platform === "win32" }, async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-reap-"));
+	// Stands in for omp blocked writing to a pty nobody reads: it ignores SIGTERM. Its command line
+	// names the hook, which is how the reaper tells it from a process that reused the pid.
+	const child = spawn(
+		process.execPath,
+		["-e", "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000)", "vscode-session-restore.js"],
+		{ stdio: ["ignore", "pipe", "ignore"] },
+	);
+	try {
+		testing.values.set("omp.agentDir", dir);
+		const mapDir = path.join(dir, "vscode-terminals");
+		fs.mkdirSync(mapDir, { recursive: true });
+		// Its SIGTERM handler is in place once it says so.
+		await once(child.stdout, "data");
+		fs.writeFileSync(path.join(mapDir, "dead-window.json"), JSON.stringify({ pid: child.pid, sessionFile: OLD, sessionId: "old-id" }));
+		const aliveFile = path.join(mapDir, "dead-window.alive");
+		fs.writeFileSync(aliveFile, "");
+		const stale = (Date.now() - 60_000) / 1000;
+		fs.utimesSync(aliveFile, stale, stale);
+
+		const { t, launched } = tracker(async () => child.exitCode === null && child.signalCode === null);
+		Object.assign(t, { launch: async (opts: LaunchOptions) => (launched.push(opts), { processId: Promise.resolve(1) }) });
+		const inner = t as unknown as { held: unknown[]; reapAndRestore(): Promise<void> };
+		inner.held = [{ sessionFile: OLD, cwd: "C:\\work" }];
+		await inner.reapAndRestore();
+		assert.notEqual(child.signalCode, null, "SIGKILL ends an omp that ignores SIGTERM");
+		assert.equal(fs.existsSync(path.join(mapDir, "dead-window.json")), false, "its record is gone");
+		assert.deepEqual(launched, [{ cwd: "C:\\work", sessionFile: OLD }], "the freed session is resumed, not forked");
+		assert.deepEqual(inner.held, []);
+	} finally {
+		child.kill("SIGKILL");
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a terminal re-adopted in a workspace with fresh storage rejoins its group, and a moved conversation keeps it", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rejoin-"));
+	const memento = () => {
+		const store = new Map<string, unknown>();
+		return { get: (key: string) => store.get(key), update: async (key: string, value: unknown) => void store.set(key, value) };
+	};
+	const globalState = memento();
+	try {
+		// The untitled workspace grouped the session; saving it to a file gave the window new workspace state.
+		const before = new SessionGroups({ workspaceState: memento(), globalState } as unknown as vscode.ExtensionContext);
+		before.assign("old-id", before.create("Agents")!.id);
+		const ctx = { workspaceState: memento(), globalState } as unknown as vscode.ExtensionContext;
+		const groups = new SessionGroups(ctx);
+		const t = new TerminalTracker(ctx, "hook.ts", index, async () => false, groups);
+		const inner = t as unknown as { track(terminal: vscode.Terminal, key: string, cwd: string): unknown; applyMapFile(file: string): void };
+		inner.track({ name: "a" } as vscode.Terminal, "key-a", "");
+		const report = (sessionFile: string) => {
+			const file = path.join(dir, "key-a.json");
+			fs.writeFileSync(file, JSON.stringify({ sessionFile, cwd: "C:\\work", state: "idle" }));
+			inner.applyMapFile(file);
+		};
+		report(OLD);
+		assert.equal(groups.groupOf("old-id")?.name, "Agents", "back in its group");
+		// omp moved the conversation to new.jsonl, which continues old-id.
+		report(NEW);
+		assert.equal(groups.groupOf("new-id")?.name, "Agents");
+		assert.equal(groups.groupOf("old-id"), undefined);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("terminal title sync writes nothing while the setting is off", async () => {
@@ -361,6 +433,18 @@ test("an enabled session title gives a new terminal the OMP image and no fixed n
 
 
 
+
+test("omp launches without OSC 8 hyperlinks unless the setting allows them", async () => {
+	const { t } = titleTracker();
+	Object.assign(t, { watchForReport: () => {} });
+	await t.launch({});
+	const env = () => (testing.terminals.at(-1) as { env: Record<string, string> }).env;
+	assert.equal(env().PI_NO_HYPERLINKS, "1", "each linked redraw would leave VS Code's terminal a marker");
+
+	testing.values.set("omp.terminalHyperlinks", true);
+	await t.launch({});
+	assert.equal(env().PI_NO_HYPERLINKS, undefined, "omp decides for itself");
+});
 
 test("the configured codicon stays while the setting is off", async () => {
 	testing.values.set("omp.terminalIcon", "terminal");
@@ -534,6 +618,7 @@ test("a configured agent directory is passed to omp so the hook writes where the
 test("sessions of one group share a locked editor group, and the group colour tints their tabs", async () => {
 	const saved = new Map<string, unknown>();
 	const ctx = {
+		globalState: { get: () => undefined, update: async () => {} },
 		workspaceState: {
 			get: (key: string) => saved.get(key),
 			update: async (key: string, value: unknown) => {

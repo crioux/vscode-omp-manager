@@ -167,6 +167,8 @@ test("SessionIndex.continuations follows continuationOf links within the bucket,
 			[movedAgain],
 		);
 		assert.deepEqual(index.continuations(movedAgain), []);
+		assert.deepEqual(index.predecessors(movedAgain), ["moved", "orig"], "nearest first");
+		assert.deepEqual(index.predecessors(original), []);
 	} finally {
 		index.dispose();
 	}

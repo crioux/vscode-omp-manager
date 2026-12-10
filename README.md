@@ -28,7 +28,7 @@ Each [GitHub release](https://github.com/MYSTRAVIL/vscode-omp-manager/releases) 
 
 The extension launches every omp with `-e <extension>/out/hook/vscode-session-restore.js`. That omp extension, built on [omp-session-core](https://github.com/MYSTRAVIL/omp-session-core), writes a small record to `<agentDir>/vscode-terminals/` when a session starts or switches, and when the agent starts working, stops, asks a question, waits on a tool approval, or opens a plan review. The sidebar reads those records to map terminals to sessions and to show status.
 
-While a window is open it touches a heartbeat beside each record. A window that crashes leaves its omp processes running under VS Code's pty host; the next window ends them before restoring, so their sessions resume instead of forking, and a session another live window still runs is left to that window.
+While a window is open it touches a heartbeat beside each record. A window that crashes or is reopened leaves its omp processes running under VS Code's pty host, which stops reading their output, so they hang. Every window ends omp whose heartbeat went stale, at startup and every ten seconds after, and then restores the sessions they held, so those resume instead of forking. Opening such a session from the sidebar ends its orphan first instead of offering a fork. A session another live window runs is left to that window.
 
 To get status and restore for omp started by hand in a VS Code shell terminal, copy `out/hook/vscode-session-restore.js` from the extension's folder (`~/.vscode/extensions/mystravil.omp-manager-<version>/`) into your omp extensions directory (`~/.omp/agent/extensions/`). Copy it again after you update the extension. Loading it twice is harmless.
 
@@ -39,6 +39,8 @@ The `OMP` output channel logs each launch with timings: terminal created, proces
 ## Session groups
 
 A group keeps related sessions together, whether they are open or closed. Hover a session row and click its folder button to pick a group or create one; the same actions are on the row's context menu. Hover a group header for its actions button (rename, colour, delete). You can also drag a session row onto a group header, and drag a header onto another header to reorder the list; dropping a row below the last group takes it out of its group. A group with no sessions left disappears.
+
+Groups belong to the workspace, and each grouped session also remembers its group. A session you resume, or one omp moves to a new file, goes back into its group with its colour and place, and missing groups come back in their old order. This covers a window that gets new workspace storage, such as an untitled workspace saved to a `.code-workspace` file when VS Code quits. Taking a session out of its group forgets it everywhere.
 
 Sessions in a group open in one editor group, so their terminals share a tab strip; `omp.terminalTabsPerGroup` turns that off. Drag a session within its group to reorder it, and drag group headers to reorder the groups themselves; groups are listed above Open. The group keeps its order and membership across VS Code restarts.
 
@@ -162,6 +164,7 @@ On macOS, use `Cmd` instead of `Ctrl`.
 | `omp.env` | `{}` | Extra environment variables for every omp the extension launches. |
 | `omp.newSessionCwd` | `workspaceRoot` | Where New Session starts: `workspaceRoot`, `activeFileFolder`, or `ask`. |
 | `omp.terminalLocation` | `editor` | Open sessions in the `editor` area or the `panel`. VS Code starts an editor terminal only once its tab is laid out, so it can appear a moment later than a panel one. |
+| `omp.terminalHyperlinks` | `false` | Let omp draw clickable OSC 8 hyperlinks. Off launches omp with `PI_NO_HYPERLINKS=1`, because VS Code's terminal keeps a marker every time a link without an `id` is redrawn, omp redraws such links every frame, and a long-running session builds up enough to freeze the window ([xterm.js#6303](https://github.com/xtermjs/xterm.js/issues/6303)). VS Code still links plain file paths and URLs in the output. |
 | `omp.terminalSessionTitle` | `false` | OMP icon and session title in terminal tabs, by writing `${sequence}` to the workspace's `terminal.integrated.tabs.title`. Turning it off restores the previous value. Applies to terminals launched while enabled. |
 | `omp.terminalTabDescription` | `true` | Working folder as the tab subtitle. Turning it off hides the subtitle for every terminal in the workspace; turning it back on restores the previous value. |
 | `omp.terminalTitleCollapse` | `none` | How an unfocused tab shortens its title: `none` keeps it full, `ellipsis` cuts it short, `initials` abbreviates it (`Test Session` becomes `TS`). The focused tab always shows the full title. Needs `omp.terminalSessionTitle`. |

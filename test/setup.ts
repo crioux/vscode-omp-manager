@@ -1,6 +1,12 @@
 // Loaded with `node --require` before the tests: stands in for the `vscode` module,
 // which only exists inside the extension host. Covers what the tested modules touch.
 import Module = require("node:module");
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+// The tracker reads and ends omp processes recorded in the agent directory; tests never touch the real one.
+process.env.PI_CODING_AGENT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "omp-test-agent-"));
 
 class EventEmitter<T> {
 	private listeners: Array<(e: T) => void> = [];
@@ -91,6 +97,7 @@ const stub = {
 	workspace: {
 		getConfiguration: configurationFor,
 		onDidChangeConfiguration: configurationChanged.event,
+		onDidChangeWorkspaceFolders: new EventEmitter<void>().event,
 		workspaceFile: undefined as unknown,
 		workspaceFolders: undefined as unknown[] | undefined,
 	},

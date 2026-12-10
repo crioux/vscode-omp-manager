@@ -585,6 +585,8 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 <style>${CSS}</style></head><body>${BODY}<script nonce="${nonce}">${SCRIPT}</script></body></html>`;
 		view.webview.onDidReceiveMessage((m) => {
 			if (m?.type === "ready") {
+				// Hiding the view reloads the webview, which starts empty again: post even when nothing changed.
+				this.lastSessions = undefined;
 				this.postUsage();
 				this.refreshSessions(true);
 			} else if (m?.type === "new") this.onNew(typeof m.cwd === "string" ? m.cwd : undefined);
@@ -599,7 +601,11 @@ export class OmpViewProvider implements vscode.WebviewViewProvider, vscode.Dispo
 		});
 		view.onDidChangeVisibility(() => {
 			this.scheduleUsage();
-			if (view.visible && this.sessionsDirty) this.refreshSessions();
+			if (!view.visible) return;
+			// VS Code drops the webview's DOM while the view is hidden, and the list starts at
+			// "Loading...": post it again even when no session changed in the meantime.
+			this.lastSessions = undefined;
+			this.refreshSessions();
 		});
 		view.onDidDispose(() => {
 			this.view = undefined;
