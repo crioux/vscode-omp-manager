@@ -1,18 +1,18 @@
 {
-  "name": "omp-manager",
-  "displayName": "OMP Session Manager",
+  "name": "omp-code",
+  "displayName": "OMP Code",
   "description": "Oh My Pi sidebar: usage limits, session history, one-click resume, and terminal restore across VS Code restarts.",
-  "version": "0.6.1",
-  "publisher": "mystravil",
+  "version": "0.1.0",
+  "publisher": "crioux",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/MYSTRAVIL/vscode-omp-manager.git"
+    "url": "https://github.com/crioux/omp-code.git"
   },
   "bugs": {
-    "url": "https://github.com/MYSTRAVIL/vscode-omp-manager/issues"
+    "url": "https://github.com/crioux/omp-code/issues"
   },
-  "homepage": "https://github.com/MYSTRAVIL/vscode-omp-manager#readme",
+  "homepage": "https://github.com/crioux/omp-code#readme",
   "keywords": [
     "omp",
     "oh-my-pi",

@@ -66,7 +66,7 @@ test("a request for a session this window runs is claimed once, and an existing 
 	const taken = takeFocusRequest(dir, `${ID}.json`, runsSession, NOW);
 	assert.equal(taken?.id, ID);
 	const claim = JSON.parse(fs.readFileSync(path.join(dir, `${ID}.claim`), "utf8"));
-	assert.equal(claim.by, "omp-manager");
+	assert.equal(claim.by, "omp-code");
 	assert.equal(takeFocusRequest(dir, `${ID}.json`, runsSession, NOW), undefined, "already claimed");
 
 	const other = "7f0a4d3c-9a43-0d2f-6c1b-8e775b0c9e1e";
@@ -174,7 +174,7 @@ afterEach(() => {
 test("the window that runs the session claims the request, shows its terminal with focus, and raises itself in the background", () => {
 	write(`${ID}.json`, request({ expiresAt: Date.now() + 60_000 }));
 	open(inApp(false), { [SESSION]: terminal });
-	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${ID}.claim`), "utf8")).by, "omp-manager");
+	assert.equal(JSON.parse(fs.readFileSync(path.join(dir, `${ID}.claim`), "utf8")).by, "omp-code");
 	assert.deepEqual(shown, [false], "terminal.show(false) takes focus");
 	assert.deepEqual(raised, [APP]);
 	assert.ok(logs.some((l) => l.includes(ID)), "the claim is logged");

@@ -1,66 +1,14 @@
 # Changelog
 
-## 0.6.1
-
-- A session reports its status as soon as omp starts, also when another omp extension built on omp-session-core loads first. In 0.6.0 such a session showed no status until its first prompt, and VS Code warned that omp had not reported its session.
-
-## 0.6.0
-
-- The omp hook now runs on [omp-session-core](https://github.com/MYSTRAVIL/omp-session-core), which other omp extensions share, and ships as one bundled file, `out/hook/vscode-session-restore.js`. If you copied `hook/vscode-session-restore.ts` into your omp extensions directory, replace it with that file.
-- A session waiting on its background jobs, such as async subagents, shows as idle and notifies "finished", because it takes input meanwhile. It shows as working again when a job's result starts the next turn. Until now it stayed working.
-- A session waiting on a tool approval shows as needing input and notifies like a question.
-- This release also ships the changes of 0.4.0 and 0.5.0, which were not published. Their sections in this changelog list them.
-
-## 0.5.0
-
-- Focus requests: another program on the same machine, such as a dashboard of your sessions, can bring a session's terminal to the front. The window that runs the session shows the terminal and takes the keyboard focus, and when VS Code is in the background it raises its own window. The handler file announces support with `focusRequests`, and the README section "Focus requests" describes the files.
-
-## 0.4.0
-
-- Launch requests: another program on the same machine, such as omp-remote, can start omp in the window that has the project folder open, or in a new window it opens for the purpose. The README section "Launch requests" describes the files.
-- A window opened for a launch request closes when its last omp session ends. Other windows never close. Turn it off with `omp.closeLaunchedWindow`.
-- A session waiting on its background jobs shows as idle once the wait ends without a new turn: Esc, `/jobs kill`, or `/clear`. Needs omp 18.21 or later, which reports these to extensions.
-- The usage view heads each Claude account with its plan, such as "Claude Max 20x", so accounts on different plans no longer look alike (omp 19 and later).
-- Opening an old copy of a session focuses the terminal that runs the copy the conversation moved to. omp 18.13.2 and later resume the newest copy anyway, so a second terminal would run the same conversation.
-- Deleting a session that an omp in another window or terminal is running is refused (omp 18.14.1 and later).
-- Opening a session that an omp in another window or terminal is running asks first, because omp would fork it into a new session file. Cancel leaves it alone; "Open a fork" resumes it as before (omp 18.14.1 and later).
-
-## 0.3.0
-
-- Session transcripts that are symlinks are listed, as omp lists and resumes them. A link to a transcript that is already listed shows once, and a session folder that is itself a symlink is still skipped.
-- The workspace session list also shows sessions from the same folders in the repository's other git worktrees, as omp's resume picker does, so a session moved with `/wt` stays listed.
-- `omp.restoreContinuesTurns` (off by default) restores sessions with `omp --restore`, so a turn that VS Code closing or crashing cut off goes on, with its subagents. Sessions opened by hand still use `--resume`. Needs omp 18.10.3 or later.
-- A session stays working when omp ends a turn it will continue: a goal or todo continuation, a queued steer, or a wait on its background jobs. These no longer show as idle or notify "finished".
-- A session waiting on an interactive plan review shows as needing input and notifies like a question. A question now notifies even when the session was idle, since omp ends the turn before opening the review.
-- A π button in the editor tab bar starts a new session. Hide it by right-clicking the tab bar.
-- Accounts in the usage view collapse: click an account's header. A collapsed account shows its highest usage, and collapse is remembered.
-- The pace marker has dark edges, so it shows on the yellow and red bars too.
-- The OMP sidebar opens at startup instead of Explorer. VS Code restores the last active view per workspace, so new windows and folders would otherwise land on Explorer. Turn it off with `omp.focusOnStartup`.
-- A session keeps its status when omp moves it to a new file, which omp does when another process holds the transcript, and after a branch.
-
-## 0.2.0
-
-- Usage meters show pacing: a marker where usage would be at an even pace through the window, and how far under or over that pace you are. Toggle with `omp.usage.showPace`.
-- Session groups collapse: click a header, or use Left and Right on it. Each header shows its session count, and collapse is remembered. A search shows every match regardless.
-- Folder groups have a `+` on hover that starts a session in that folder.
-- A resumed session shows a hollow "starting" dot until omp reports, which can take several seconds on a large session.
-- An `OMP` output channel logs each launch: terminal created, process started, and omp's first report, with timings.
-- Restore waits at most 2s (was 10s) for each terminal's process before opening the next, and the missing-hook warning comes after 10s (was 20s), with a Show Log button.
-- The first session scan no longer blocks the extension host; it reads files in chunks, and the resume picker shows a busy bar until it finishes.
-
-## 0.1.1
-
-- Sidebar content uses more of the width: 8px from the left edge, and the right edge lines up with the session list's scrollbar lane.
-- The omp hook no longer leaves `.tmp` files behind or drops a status update when Windows blocks a file replace.
-- Usage limit warnings are remembered across windows and restarts, so each limit warns once per reset window.
-
 ## 0.1.0
 
-First release.
+First release as OMP Code, a fork of [OMP Session Manager](https://github.com/MYSTRAVIL/vscode-omp-manager) 0.6.1 by MYSTRAVIL. Its extension id is `crioux.omp-code`: uninstall `mystravil.omp-manager` before installing it, or both restore your sessions.
 
-- Sidebar with usage limits from `omp usage`: countdown and local reset time, warning color, optional status bar item and warning notification.
-- Session history for the workspace or all sessions, grouped by date or folder, with search and keyboard navigation.
-- Live status for open sessions (idle, working, needs input), with VS Code or OS notifications when a background session finishes or asks a question.
-- Restore the sessions that were open when VS Code closed, in tab order, with an option to ask first.
-- Launch settings: extra arguments, environment variables, start folder, tab icon and color.
-- Keybindings for New Session, Resume Session, and Focus Next Session Needing Input.
+- Session groups: named, coloured groups that hold sessions whether they are open or closed. Assign a session from its row or by dragging it onto a group, reorder sessions inside a group and groups in the list by dragging, and set a colour per group or per session. A group's sessions share one editor group (`omp.terminalTabsPerGroup`), and their terminal tabs take its colour.
+- A resumed session rejoins its group, with its colour and place, also in a window that VS Code gave new workspace storage, such as an untitled workspace saved to a file. A session omp moves to a new file keeps its place.
+- Tab titles: `omp.terminalSessionTitle` shows each session's title and the OMP icon in its tab, `omp.terminalTitleCollapse` shortens unfocused titles, `omp.terminalTabDescription` hides the working-folder subtitle, and `omp.terminalTabGroup` picks the editor group a new session opens in.
+- Status: a session waiting on subagents it spawned shows an orange pulsing dot, one processing a prompt a green pulsing dot, and one waiting on your answer, approval, or plan review a blue pulsing dot.
+- The session list shows only the newest file of a conversation omp moved to a new file, instead of one row per file.
+- Crash recovery: a window ends omp processes left behind by a window that crashed or was reopened, at startup and every ten seconds after, then restores their sessions instead of forking them. A session another live window runs is left to that window.
+- `omp.terminalHyperlinks`, off by default, launches omp without OSC 8 hyperlinks. VS Code's terminal keeps a marker for every redraw of a link without an id, and a long-running session built up enough of them to freeze the window ([xterm.js#6303](https://github.com/xtermjs/xterm.js/issues/6303)).
+- Fixes: dragging a session inside a group that has members the sidebar does not show; the session list staying on "Loading..." after switching sidebar views; the sidebar rebuilding the whole list every time a running session wrote its file.

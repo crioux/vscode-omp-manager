@@ -1,6 +1,6 @@
 // Oh My Pi extension: report which session each VS Code terminal runs, and what it is doing.
 //
-// The OMP Session Manager VS Code extension (vscode-omp-manager) bundles this file with
+// The OMP Code VS Code extension (omp-code) bundles this file with
 // @mystravil/omp-session-core into `out/hook/vscode-session-restore.js` and passes the
 // bundle to every omp it launches with `-e`. Installed as a global omp extension, the
 // bundle also reports for omp started by hand in a VS Code shell terminal; loading it

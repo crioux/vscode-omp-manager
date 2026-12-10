@@ -36,4 +36,4 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           # This version's CHANGELOG section becomes the release notes.
           awk -v v="$version" '$0 == "## " v {f=1; next} /^## /{f=0} f' CHANGELOG.md > notes.md
-          gh release create "$GITHUB_REF_NAME" "omp-manager-$version.vsix" --title "$GITHUB_REF_NAME" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" "omp-code-$version.vsix" --title "$GITHUB_REF_NAME" --notes-file notes.md

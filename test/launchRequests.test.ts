@@ -70,7 +70,7 @@ test("a request for an open folder is claimed once, and an existing claim is lef
 	const taken = takeRequest(dir, `${ID}.json`, [APP], NOW);
 	assert.equal(taken?.id, ID);
 	const claim = JSON.parse(fs.readFileSync(path.join(dir, `${ID}.claim`), "utf8"));
-	assert.equal(claim.by, "omp-manager");
+	assert.equal(claim.by, "omp-code");
 	assert.equal(takeRequest(dir, `${ID}.json`, [APP], NOW), undefined, "already claimed");
 
 	const other = "7f0a4d3c-9a43-0d2f-6c1b-8e775b0c9e1e";

@@ -91,7 +91,7 @@ export function claim(file: string, now = Date.now()): boolean {
 		return false;
 	}
 	try {
-		fs.writeSync(fd, JSON.stringify({ by: "omp-manager", pid: process.pid, at: now }));
+		fs.writeSync(fd, JSON.stringify({ by: "omp-code", pid: process.pid, at: now }));
 	} catch {
 		// The request is ours once the file exists; its content is only informational.
 	} finally {
